@@ -1,0 +1,315 @@
+"""サーバの統合テスト。
+
+偽のhidg（通常ファイル）を指定し、認証・全離し・単一接続・不正フレームを
+標準ライブラリのsocketだけで検証する。実際のHIDやUDCは使わない。
+"""
+from __future__ import annotations
+
+import ipaddress
+import os
+import socket
+import tempfile
+import threading
+import time
+import unittest
+
+from pi_kvm import config as config_mod
+from pi_kvm import protocol
+from pi_kvm import server as server_mod
+
+# 認証タイムアウトを短くしてテストを高速化する（本番は既定5秒）。
+AUTH_TIMEOUT = 0.5
+
+
+class _ServerTestBase(unittest.TestCase):
+    """偽hidgファイル付きのサーバ起動・クライアント接続を司る基底クラス。"""
+
+    def setUp(self, allowed_ips: tuple[ipaddress._BaseNetwork, ...] = ()):  # type: ignore[type-arg]
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._hidg_kbd = os.path.join(self._tmpdir.name, "kbd.bin")
+        self._hidg_mouse = os.path.join(self._tmpdir.name, "mouse.bin")
+        self._udc_state = os.path.join(self._tmpdir.name, "udc_state")
+        # ReportWriterはO_CREATEで開かないため、テスト側で実ファイルを先に作る。
+        for path in (self._hidg_kbd, self._hidg_mouse):
+            open(path, "wb").close()
+        self._config = config_mod.Config(
+            token="secret-token",
+            auth_timeout=AUTH_TIMEOUT,
+            hidg_kbd=self._hidg_kbd,
+            hidg_mouse=self._hidg_mouse,
+            udc_state_path=self._udc_state,
+            allowed_ips=allowed_ips,
+        )
+        self._server = server_mod.KvmServer(self._config)
+        self._thread = threading.Thread(target=self._server.run, daemon=True)
+        self._thread.start()
+        self._wait_for(lambda: self._server.port is not None)
+
+    def tearDown(self):
+        self._server.stop()
+        self._thread.join(timeout=5.0)
+        self._tmpdir.cleanup()
+
+    # --- ヘルパー ---
+
+    def _wait_for(self, predicate, timeout=3.0, interval=0.02) -> bool:
+        """predicateがTrueになるまでpollする。TimeoutErrorで失敗扱い。"""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(interval)
+        raise AssertionError("待ち合わせがタイムアウトしました")
+
+    def _connect(self) -> socket.socket:
+        return socket.create_connection(("127.0.0.1", self._server.port), timeout=5.0)
+
+    def _recv_frame(self, sock: socket.socket, decoder: protocol.StreamDecoder) -> protocol.Frame:
+        """フレームが1つ届くまで読む。切断時は例外。"""
+        buf = b""
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                raise AssertionError("期待するフレーム前に接続が閉じました")
+            buf += chunk
+            frames = decoder.feed(buf)
+            if frames:
+                return frames[0]
+
+    def _recv_all(self, sock: socket.socket) -> list[protocol.Frame]:
+        """切断されるまで読み、デコードできたフレームを全部返す。"""
+        sock.settimeout(2.0)
+        buf = b""
+        decoder = protocol.StreamDecoder()
+        frames: list[protocol.Frame] = []
+        while True:
+            try:
+                chunk = sock.recv(65536)
+            except socket.timeout:
+                break
+            if not chunk:
+                break
+            buf += chunk
+            try:
+                frames.extend(decoder.feed(buf))
+            except protocol.ProtocolError:
+                break
+        return frames
+
+    def _authenticate(self, sock: socket.socket, token: str = "secret-token") -> list[protocol.Frame]:
+        """HELLOを送り、HELLO_OK（＋STATUS）まで受け取る。"""
+        sock.sendall(protocol.encode_hello_frame(token))
+        decoder = protocol.StreamDecoder()
+        ok = self._recv_frame(sock, decoder)
+        self.assertEqual(ok.type, protocol.MessageType.HELLO_OK)
+        return [ok]
+
+    def _read_hidg(self, path: str) -> bytes:
+        with open(path, "rb") as f:
+            return f.read()
+
+    def _wait_hidg(self, path: str) -> bytes:
+        """ファイルに書き込みが始まるまでpollして内容を返す。"""
+        self._wait_for(lambda: os.path.getsize(path) > 0)
+        return self._read_hidg(path)
+
+    def _assert_release_all(self):
+        """両hidgに全離しレポートが書かれていることを確認する。"""
+        kbd = self._wait_hidg(self._hidg_kbd)
+        mouse = self._wait_hidg(self._hidg_mouse)
+        # 追記されるため、全体がゼロバイト（全キー／全ボタン離し）であること。
+        self.assertGreater(len(kbd), 0)
+        self.assertGreater(len(mouse), 0)
+        self.assertEqual(kbd, bytes(len(kbd)))
+        self.assertEqual(mouse, bytes(len(mouse)))
+        self.assertEqual(len(kbd) % 8, 0)
+        self.assertEqual(len(mouse) % 6, 0)
+
+
+class AuthTests(_ServerTestBase):
+    """認証：正しいトークン／誤トークン／タイムアウト／認証後のHELLO再送。"""
+
+    def test_correct_token_gets_hello_ok_and_status(self):
+        # UDC状態ファイルを書いておき、認証後にSTATUSが返ることを確認する。
+        with open(self._udc_state, "w", encoding="utf-8") as f:
+            f.write("configured\n")
+        sock = self._connect()
+        self.assertEqual(self._authenticate(sock), [protocol.Frame(
+            type=protocol.MessageType.HELLO_OK, payload=b"")])
+        decoder = protocol.StreamDecoder()
+        status = self._recv_frame(sock, decoder)
+        self.assertEqual(status.type, protocol.MessageType.STATUS)
+        self.assertEqual(status.payload, b"configured")
+        sock.close()
+
+    def test_wrong_token_gets_error(self):
+        sock = self._connect()
+        sock.sendall(protocol.encode_hello_frame("wrong-token"))
+        frame = self._recv_frame(sock, protocol.StreamDecoder())
+        self.assertEqual(frame.type, protocol.MessageType.ERROR)
+        self.assertIn("認証", frame.payload.decode("utf-8"))
+        sock.close()
+
+    def test_auth_timeout_disconnects(self):
+        # HELLOを送らない。auth_timeout後にサーバ側から切断される。
+        sock = self._connect()
+        self.assertEqual(sock.recv(65536), b"")
+        sock.close()
+
+    def test_hello_resent_after_auth_is_error(self):
+        # 認証済み接続でHELLOを再送するとERRORを返して切断される。
+        sock = self._connect()
+        self._authenticate(sock)
+        sock.sendall(protocol.encode_hello_frame("secret-token"))
+        frames = self._recv_all(sock)
+        self.assertTrue(any(f.type == protocol.MessageType.ERROR for f in frames))
+
+
+class InputFrameTests(_ServerTestBase):
+    """KBD／MOUSE_ABS／PINGフレームと不正フレームの処理。"""
+
+    def test_kbd_frame_written_to_hidg(self):
+        sock = self._connect()
+        self._authenticate(sock)
+        report = protocol.KbdReport(modifier=0x02, usages=[4])
+        sock.sendall(protocol.encode_kbd_frame(report))
+        data = self._wait_hidg(self._hidg_kbd)
+        # 届いたキーボードレポートがペイロードそのまま書かれている。
+        self.assertTrue(data.startswith(protocol.encode_kbd_payload(report)))
+        sock.close()
+
+    def test_mouse_frame_written_to_hidg(self):
+        sock = self._connect()
+        self._authenticate(sock)
+        report = protocol.MouseReport(buttons=0x01, x=100, y=200)
+        sock.sendall(protocol.encode_mouse_abs_frame(report))
+        data = self._wait_hidg(self._hidg_mouse)
+        self.assertTrue(data.startswith(protocol.encode_mouse_payload(report)))
+        sock.close()
+
+    def test_ping_pong(self):
+        sock = self._connect()
+        self._authenticate(sock)
+        sock.sendall(protocol.encode_ping_frame())
+        frame = self._recv_frame(sock, protocol.StreamDecoder())
+        self.assertEqual(frame.type, protocol.MessageType.PONG)
+        sock.close()
+
+    def test_invalid_frame_type_gets_error_and_disconnect(self):
+        # 存在しないフレーム種別（0xFF）はERRORで答えて切断する。
+        sock = self._connect()
+        self._authenticate(sock)
+        bad = bytes([protocol.PROTOCOL_VERSION, 0xFF, 0x00, 0x00])
+        sock.sendall(bad)
+        frames = self._recv_all(sock)
+        self.assertTrue(any(f.type == protocol.MessageType.ERROR for f in frames))
+
+
+class SingleConnectionTests(_ServerTestBase):
+    """同時接続は1つだけ。2つ目はERRORで拒否される。"""
+
+    def test_second_connection_rejected(self):
+        client1 = self._connect()
+        # HELLO_OKを受け取ってからclient2をつなぐ（サーバ側でactive確定）。
+        self._authenticate(client1)
+        client2 = self._connect()
+        frames = self._recv_all(client2)
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(frames[0].type, protocol.MessageType.ERROR)
+        self.assertEqual(frames[0].payload.decode("utf-8"), server_mod.ERROR_CONNECTION_BUSY)
+        client2.close()
+        client1.close()
+
+
+class FailsafeTests(_ServerTestBase):
+    """heartbeat途絶・切断・RELEASE_ALL・stop()で全離しされる。"""
+
+    def test_release_all_frame(self):
+        sock = self._connect()
+        self._authenticate(sock)
+        sock.sendall(protocol.encode_release_all_frame())
+        self._assert_release_all()
+        sock.close()
+
+    def test_release_all_on_disconnect(self):
+        sock = self._connect()
+        self._authenticate(sock)
+        # クライアントが切断したら全離しレポートが書かれる。
+        sock.close()
+        self._assert_release_all()
+
+    def test_release_all_on_heartbeat_timeout_and_connection_survives(self):
+        # heartbeatが途絶えても接続は維持され、PINGには返事をする。
+        sock = self._connect()
+        self._authenticate(sock)
+        time.sleep(server_mod.HEARTBEAT_TIMEOUT + 0.5)
+        self._assert_release_all()
+        # 接続はまだ生きている。
+        sock.sendall(protocol.encode_ping_frame())
+        frame = self._recv_frame(sock, protocol.StreamDecoder())
+        self.assertEqual(frame.type, protocol.MessageType.PONG)
+        sock.close()
+
+    def test_stop_releases_all_keys(self):
+        # stop()（SIGTERM相当）でも全離しレポートが書かれる。
+        sock = self._connect()
+        self._authenticate(sock)
+        self._server.stop()
+        self._thread.join(timeout=5.0)
+        self._assert_release_all()
+        sock.close()
+
+
+class AllowedIpTests(unittest.TestCase):
+    """送信元IPの許可リスト（空なら全許可、外れは黙って切断）。"""
+
+    def _run_with_config(self, allowed_ips):
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        kbd = os.path.join(tmpdir.name, "kbd.bin")
+        mouse = os.path.join(tmpdir.name, "mouse.bin")
+        for path in (kbd, mouse):
+            open(path, "wb").close()
+        cfg = config_mod.Config(
+            token="secret-token",
+            auth_timeout=AUTH_TIMEOUT,
+            hidg_kbd=kbd,
+            hidg_mouse=mouse,
+            allowed_ips=allowed_ips,
+        )
+        server = server_mod.KvmServer(cfg)
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+        # 後から登録したクリーンアップが先に動く（LIFO）ので、stop→joinの順になる。
+        # joinにタイムアウトを付けないとサーバが止まらずテストが永久ハングする。
+        self.addCleanup(thread.join, 5.0)
+        self.addCleanup(server.stop)
+        deadline = time.monotonic() + 3.0
+        while server.port is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return server
+
+    def test_ip_allowed(self):
+        server = self._run_with_config((ipaddress.ip_network("127.0.0.0/8"),))
+        sock = socket.create_connection(("127.0.0.1", server.port), timeout=5.0)
+        sock.sendall(protocol.encode_hello_frame("secret-token"))
+        decoder = protocol.StreamDecoder()
+        while True:
+            chunk = sock.recv(65536)
+            frames = decoder.feed(chunk)
+            if frames:
+                break
+        self.assertEqual(frames[0].type, protocol.MessageType.HELLO_OK)
+        sock.close()
+
+    def test_ip_not_allowed_silently_closed(self):
+        # 127.0.0.1は203.0.113.0/24に属さない。フレームは返らず切断される。
+        server = self._run_with_config((ipaddress.ip_network("203.0.113.0/24"),))
+        sock = socket.create_connection(("127.0.0.1", server.port), timeout=5.0)
+        sock.settimeout(3.0)
+        self.assertEqual(sock.recv(65536), b"")
+        sock.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
