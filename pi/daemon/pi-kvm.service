@@ -1,0 +1,27 @@
+[Unit]
+Description=pi-kvm KVM daemon (TCP server)
+# 起動順: HIDゴジェット構成（pi-kvm-gadget.service）の後に起動する
+After=pi-kvm-gadget.service
+Requires=pi-kvm-gadget.service
+# mDNS（Avahi）は無くても動作するが、あれば望ましい
+Wants=avahi-daemon.service
+After=avahi-daemon.service
+
+[Service]
+# 設定ファイル（インストール時に生成。トークンはここに入れる）
+# PYTHONPATH を明示して `python3 -m pi_kvm` が場所に関係なく解決できるようにする
+# 配置先は固定: /usr/local/lib/pi-kvm/daemon
+Environment=PYTHONPATH=/usr/local/lib/pi-kvm/daemon
+ExecStart=/usr/bin/python3 -m pi_kvm --config /etc/pi-kvm.conf
+Restart=on-failure
+RestartSec=3
+# 突然の電源断を想定: ファイルに書き出さず、journaldのログのみ
+StandardOutput=journal
+StandardError=journal
+# セキュリティ強化
+NoNewPrivileges=yes
+PrivateTmp=yes
+User=root
+
+[Install]
+WantedBy=multi-user.target

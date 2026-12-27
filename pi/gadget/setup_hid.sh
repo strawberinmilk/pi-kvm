@@ -1,7 +1,212 @@
 #!/bin/sh
-# Pi Zero 2WでUSB HIDゴジェット（キーボード＋絶対座標マウス）を構成するスクリプト。
-# 現状はスキャフォールド。実装は親issue #1の設計に従って進める。
+# Pi Zero 2WでHIDゴジェット（キーボード＋絶対座標マウス）を構成するスクリプト（issue #5）。
+#
+# - configfsで複合HIDゴジェットを構成する。start/stopはどちらも冪等。
+# - キーボード: ブートキーボード準拠の8バイトreport。usage/logical maximumを
+#   0xFFまで広げ、JISキー（半角/全角 usage 0x87、ひらがな 0x89 など）が
+#   レポートを通るようにする。
+# - マウス: 絶対座標マウスの6バイトreport。X/Yは0..32767、ボタン5つ、ホイール。
+# - bus-powered、MaxPower 500mAを宣言する。
+# - VID/PIDは汎用のもの（0x0525/nop-old-id）を使い、実在メーカーを騙らない。
+# - 公開する機能はHIDの2つのみ。ストレージ・ネットワーク・シリアル・
+#   オーディオ等の他のUSB機能は構成しない（操作対象PCからは純粋な
+#   キーボード／マウスとしてのみ見える）。
+# - HIDレポートIDは使わない（0）。OS側のbootプロトコルを壊さないため。
+#
+# 実行環境: Raspberry Pi（root、dwc2がOTGポートで有効な状態）
 set -eu
 
-echo "TODO: USB HIDゴジェットの構成（configfs）を実装する（issue #1参照）" >&2
-exit 0
+CONFIGFS_ROOT=/sys/kernel/config
+GADGET_NAME=pi_kvm
+UDC=microb
+GADGET_PATH="$CONFIGFS_ROOT/udc/$UDC/gadgets/$GADGET_NAME"
+KBD_FUNC="$GADGET_PATH/functions/hid.kbd"
+MOUSE_FUNC="$GADGET_PATH/functions/hid.mouse"
+
+# vendor 0x0525 / product 0x4750 は「nop-old-id」として広く使われる汎用値。
+# 実在メーカーのIDは使わない。
+VENDOR_ID=0x0525
+PRODUCT_ID=0x4750
+BDC_MAX_POWER=500 # mA
+
+log() { printf '%s: %s\n' setup_hid "$*"; }
+die() { printf '%s: %s\n' setup_hid "$*" >&2; exit 1; }
+
+# UDCが存在するか（dwc2 overlayが無効ならmicrobは作られない）
+udc_present() {
+  [ -d "$CONFIGFS_ROOT/udc/$UDC" ]
+}
+
+# このスクリプトのゴジェットがUDCにバインド済みか
+is_bound() {
+  cur=$(cat "$CONFIGFS_ROOT/udc/$UDC/current_gadget" 2>/dev/null) || cur=""
+  [ -n "$cur" ] && [ "$cur" = "$GADGET_PATH" ]
+}
+
+# start: configfsでゴジェットを構成し、UDCへバインドする（冪等）
+do_start() {
+  udc_present ||
+    die "UDC $UDC が見つかりません。dwc2 overlay等の確認が必要です（docs/pi-setup.md 参照）"
+
+  # 他名義のHIDゴジェットが残っていないか確認（壊れた構成を自動では直さない）
+  for d in "$CONFIGFS_ROOT/udc/$UDC/gadgets"/*; do
+    [ -d "$d" ] || continue
+    [ "$d" = "$GADGET_PATH" ] && continue
+    die "別の名義（$(basename "$d")）でゴジェットが残っています。手動で整理してください"
+  done
+
+  # 他ゴジェットがバインド中なら拒否（上書きしない）
+  cur=$(cat "$CONFIGFS_ROOT/udc/$UDC/current_gadget" 2>/dev/null) || cur=""
+  if [ -n "$cur" ] && [ "$cur" != "$GADGET_PATH" ]; then
+    die "UDCには別のゴジェット（$cur）がバインドされています"
+  fi
+
+  # 既存のpi_kvmゴジェットはそのまま再利用（冪等）
+  mkdir -p "$GADGET_PATH"
+  printf '%s\n' "$VENDOR_ID" >"$GADGET_PATH/idVendor"
+  printf '%s\n' "$PRODUCT_ID" >"$GADGET_PATH/idProduct"
+  printf '%s\n' "bus-powered" >"$GADGET_PATH/bcdDevice"
+  printf '%s\n' "$BDC_MAX_POWER" >"$GADGET_PATH/max_power"
+
+  # HID関数2つ。functions/以下にmkdirするのが関数生成のトリガ。
+  # キーボードが先に作られるため /dev/hidg0=キーボード、/dev/hidg1=マウスになる。
+  if [ ! -d "$KBD_FUNC" ]; then
+    mkdir "$KBD_FUNC"
+    printf 'keyboard\n' >"$KBD_FUNC/protocol"
+    printf '%s\n' 8 >"$KBD_FUNC/report_length"
+  fi
+  if [ ! -d "$MOUSE_FUNC" ]; then
+    mkdir "$MOUSE_FUNC"
+    printf 'mouse\n' >"$MOUSE_FUNC/protocol"
+    printf '%s\n' 6 >"$MOUSE_FUNC/report_length"
+  fi
+
+  # レポート記述子（HIDレポートIDなし＝0で列挙される）
+  write_kbd_report_desc
+  write_mouse_report_desc
+
+  # UDCへバインド（バインドでホストに列挙される）
+  if ! is_bound; then
+    ln -s "$GADGET_PATH" "$CONFIGFS_ROOT/udc/$UDC/current_gadget" 2>/dev/null ||
+      die "UDCへのバインドに失敗しました（configfsを確認してください）"
+  fi
+
+  is_bound || die "バインド確認に失敗しました"
+  log "HIDゴジェットを構成しました（キーボード8バイト・マウス6バイト、HID機能のみ）"
+}
+
+# stop: バインド解除と構成の削除（未構成でも成功＝冪等）
+do_stop() {
+  udc_present || {
+    log "UDC $UDC がありません（未構成扱いで成功）"
+    return 0
+  }
+
+  # バインド解除
+  cur=$(cat "$CONFIGFS_ROOT/udc/$UDC/current_gadget" 2>/dev/null) || cur=""
+  if [ "$cur" = "$GADGET_PATH" ]; then
+    rm -f "$CONFIGFS_ROOT/udc/$UDC/current_gadget"
+  fi
+
+  # 構成の削除（ Functions → gadget の順に空ける。存在しなければスキップ）
+  for f in hid.kbd hid.mouse; do
+    [ -d "$GADGET_PATH/functions/$f" ] || continue
+    # 記述子など属性は削除時に自動で消える。空ディレクトリとして削除する。
+    rmdir "$GADGET_PATH/functions/$f" 2>/dev/null ||
+      log "関数 $f の削除に失敗（使用中の可能性）。UDCバインドとhidgOFを閉じてから再実行してください"
+  done
+  if [ -d "$GADGET_PATH" ]; then
+    rmdir "$GADGET_PATH" 2>/dev/null ||
+      log "ゴジェット $GADGET_NAME の削除に失敗（使用中の可能性）"
+  fi
+  log "HIDゴジェットを解除しました（未構成でも成功）"
+  return 0
+}
+
+# status: バインド状況の表示
+do_status() {
+  if udc_present && is_bound; then
+    printf 'pi_kvm ゴジェット: バインド済み (%s)\n' "$CONFIGFS_ROOT/udc/$UDC/current_gadget"
+  elif udc_present; then
+    printf 'pi_kvm ゴジェット: 未バインド\n'
+  else
+    printf 'pi_kvm ゴジェット: UDC %s なし（dwc2 overlayの確認）\n' "$UDC"
+  fi
+}
+
+# キーボードのHID記述子。
+# bootキーボード準拠の8バイトreport:
+#   [modifier(1)][reserved(1)][keycode0..5(6)]
+# usage/logical maximumを0xFFまで広げ、JISキー（0x87 半角/全角、0x89 ひらがな、
+# 0x8E/0x8F かななど）がレポートを通るようにする。
+write_kbd_report_desc() {
+  cat >"$KBD_FUNC/report_desc" <<'EOF'
+0x05, 0x01,        // Usage Page (Generic Desktop)
+0x09, 0x06,        // Usage (Keyboard)
+0xa1, 0x01,        // Collection (Application)
+0x05, 0x07,        //   Usage Page (Keyboard/Keypad)
+0x15, 0x00,        //   Logical Minimum (0)
+0x25, 0xff,        //   Logical Maximum (255: JIS usage 0x87/0x89 等も通す)
+0x75, 0x01,        //   Report Size (1)
+0x95, 0x08,        //   Report Count (8)
+0x81, 0x07,        //   Input (Data,Var,Abs) - bitfield: modifier byte
+0x95, 0x01,        //   Report Count (1)
+0x81, 0x03,        //   Input (Cnst,Var,Abs) - reserved byte
+0x95, 0x06,        //   Report Count (6)
+0x81, 0x00,        //   Input (Data,Array) - keycodes 6 byte
+0xc0,              // End Collection
+EOF
+}
+
+# 絶対座標マウスのHID記述子。6バイトreport:
+#   [buttons(1)][x_lo][x_hi][y_lo][y_hi][wheel(1)]
+# X/Yは0..32767の絶対座標。ボタン5つ、ホイール1つ。
+# bootマウスとの互換性のためusage/collection構成は従来通り保つ。
+write_mouse_report_desc() {
+  cat >"$MOUSE_FUNC/report_desc" <<'EOF'
+0x05, 0x01,        // Usage Page (Generic Desktop)
+0x09, 0x02,        // Usage (Mouse)
+0xa1, 0x01,        // Collection (Application)
+0x09, 0x01,        //   Usage (Pointer)
+0xa1, 0x00,        //   Collection (Physical)
+0x05, 0x09,        //     Usage Page (Button)
+0x19, 0x01,        //     Logical Minimum (1)
+0x29, 0x05,        //     Logical Maximum (5)
+0x75, 0x01,        //     Report Size (1)
+0x95, 0x05,        //     Report Count (5)
+0x81, 0x02,        //     Input (Data,Var,Abs) - 5 buttons
+0x95, 0x01,        //     Report Count (1)
+0x75, 0x03,        //     Report Size (3)
+0x81, 0x03,        //     Input (Cnst,Var,Abs) - padding to byte
+0x05, 0x01,        //     Usage Page (Generic Desktop)
+0x09, 0x30,        //     Usage (X)
+0x09, 0x31,        //     Usage (Y)
+0x15, 0x00,        //     Logical Minimum (0)
+0x26, 0xff, 0x7f,  //     Logical Maximum (32767)
+0x75, 0x10,        //     Report Size (16)
+0x95, 0x02,        //     Report Count (2)
+0x81, 0x02,        //     Input (Data,Var,Abs) - X, Y
+0x09, 0x38,        //     Usage (Wheel)
+0x15, 0x81,        //     Logical Minimum (-127)
+0x25, 0x7f,        //     Logical Maximum (127)
+0x75, 0x08,        //     Report Size (8)
+0x95, 0x01,        //     Report Count (1)
+0x81, 0x06,        //     Input (Data,Var,Rel) - wheel
+0xc0,              //   End Collection (Physical)
+0xc0,              // End Collection (Application)
+EOF
+}
+
+usage() {
+  printf '使い方: setup_hid.sh {start|stop|status}\n'
+  printf '  start : HIDゴジェットを構成しUDCにバインドする（冪等）\n'
+  printf '  stop  : ゴジェットを解除する（未構成でも成功）\n'
+  printf '  status: バインド状況を表示する\n'
+}
+
+case "${1:-}" in
+  start) do_start ;;
+  stop) do_stop ;;
+  status) do_status ;;
+  *) usage >&2; exit 2 ;;
+esac

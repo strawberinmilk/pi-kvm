@@ -1,0 +1,21 @@
+[Unit]
+Description=pi-kvm USB HIDゴジェット構成（キーボード＋絶対座標マウス）
+# デーモンより先にゴジェットを構成する（systemdが順序保証する）
+Before=pi-kvm.service
+# configfsとUDCが揃っていることを待つ（dwc2 overlayのロード完了待ち）
+After=sys-kernel-config.mount
+Wants=network.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# setup_hid.sh start は冪等（再実行・起動時どちらも安全）
+ExecStart=/usr/local/lib/pi-kvm/setup_hid.sh start
+# 停止時は全キー／全ボタンを離す（ホスト側に押されたまま残らないように）
+# デーモン側のSIGTERM処理（全離し）の後にゴジェットを解除する
+ExecStop=/usr/local/lib/pi-kvm/setup_hid.sh stop
+# rootで実行（configfsへの書き込みにはrootが必要）
+User=root
+
+[Install]
+WantedBy=multi-user.target

@@ -19,9 +19,9 @@ yarn test
 echo "== ビルド =="
 yarn build
 
-echo "== シェル構文チェック（pi/gadget）=="
-for script in pi/gadget/*.sh; do
-  sh -n "$script"
+echo "== シェルチェック（pi/gadget とインストールスクリプト）=="
+for script in pi/gadget/*.sh pi/install.sh; do
+  shellcheck "$script"
 done
 
 echo "== Pythonテスト（pi/daemon）=="
