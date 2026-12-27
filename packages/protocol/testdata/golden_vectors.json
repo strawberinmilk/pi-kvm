@@ -1,0 +1,68 @@
+{
+  "description": "issue #3のフレームプロトコル共通ゴールデンベクタ。TypeScriptとPythonの両実装で同じバイト列になることを検証する。",
+  "protocol_version": 1,
+  "vectors": [
+    {
+      "name": "hello",
+      "type": 1,
+      "payload_hex": "64756d6d792d746f6b656e",
+      "frame_hex": "0101000b64756d6d792d746f6b656e",
+      "token": "dummy-token"
+    },
+    {
+      "name": "hello_ok",
+      "type": 2,
+      "payload_hex": "",
+      "frame_hex": "01020000"
+    },
+    {
+      "name": "kbd",
+      "type": 3,
+      "payload_hex": "0200040506000000",
+      "frame_hex": "010300080200040506000000",
+      "modifier": 2,
+      "usages": [4, 5, 6]
+    },
+    {
+      "name": "mouse_abs",
+      "type": 4,
+      "payload_hex": "03e803d007ff",
+      "frame_hex": "0104000603e803d007ff",
+      "buttons": 3,
+      "x": 1000,
+      "y": 2000,
+      "wheel": -1
+    },
+    {
+      "name": "ping",
+      "type": 5,
+      "payload_hex": "",
+      "frame_hex": "01050000"
+    },
+    {
+      "name": "pong",
+      "type": 6,
+      "payload_hex": "",
+      "frame_hex": "01060000"
+    },
+    {
+      "name": "release_all",
+      "type": 7,
+      "payload_hex": "",
+      "frame_hex": "01070000"
+    },
+    {
+      "name": "status",
+      "type": 8,
+      "payload_hex": "0a14",
+      "frame_hex": "010800020a14"
+    },
+    {
+      "name": "error",
+      "type": 9,
+      "payload_hex": "6e67",
+      "frame_hex": "010900026e67",
+      "message": "ng"
+    }
+  ]
+}
