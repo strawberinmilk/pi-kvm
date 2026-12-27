@@ -1,0 +1,7 @@
+# pi-kvm: USB HIDゴジェット（/dev/hidg0, /dev/hidg1）の権限ルール
+# インストール時に /etc/udev/rules.d/ へ配置する。
+# dwc2 ゴジェットモジュールが生成する hidg デバイスにグループと権限を付与する。
+# root 以外の運用を想定した場合の準備（systemdは root で実行するため
+# 常時必須ではないが、udev で整えておくと手動デバッグも容易になる）。
+SUBSYSTEM=="usb_gadget", KERNEL=="udc*", MODE="0660", GROUP="root"
+KERNEL=="hidg[0-9]*", MODE="0660", GROUP="root"

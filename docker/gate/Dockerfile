@@ -3,7 +3,7 @@
 FROM node:22-bookworm-slim
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends python3 \
+ && apt-get install -y --no-install-recommends python3 shellcheck \
  && rm -rf /var/lib/apt/lists/*
 
 # Electronバイナリのダウンロードをスキップ（型とスキャフォールドの確認だけで良いため）

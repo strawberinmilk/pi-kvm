@@ -8,3 +8,4 @@ pi-kvmプロジェクトのドキュメント置き場。
   - `packages/protocol`: アプリとPiデモンの間でのメッセージ定義（TypeScript）
   - `pi/daemon`: Pi Zero 2Wで動くデーモン（Python標準ライブラリのみ）
   - `pi/gadget`: Pi側のUSB HIDゴジェット設定（シェルスクリプト）
+- Piのセットアップ手順: `docs/pi-setup.md`（OSインストール・WiFi・read-only root化）

@@ -1,0 +1,14 @@
+<?xml version="1.0"?>
+<!-- pi-kvm: Avahi mDNSサービス定義
+  操作対象側（メイン機）が `_pi-kvm._tcp` でmDNS発見できるようにする。
+  インストール時に /etc/avahi/services/ へ配置する。
+  ポートは daemon 設定の port（既定8765）と一致させる。
+  公開リポジトリのため、実在のIP・ホスト名は書かない（プレースホルダのみ）。 -->
+<service-group>
+  <name replace-wildcards="yes">pi-kvm on %h</name>
+  <service>
+    <type>_pi-kvm._tcp</type>
+    <port>8765</port>
+    <txt-record>proto=v1</txt-record>
+  </service>
+</service-group>
