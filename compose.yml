@@ -1,0 +1,9 @@
+services:
+  gate:
+    build:
+      context: .
+      dockerfile: docker/gate/Dockerfile
+    working_dir: /work
+    volumes:
+      - .:/work
+    command: ["scripts/gate.sh"]
