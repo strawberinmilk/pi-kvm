@@ -1,0 +1,22 @@
+{
+  "name": "@pi-kvm/desktop",
+  "version": "0.0.1",
+  "private": true,
+  "description": "KVMメイン機用のElectronアプリ（React + TypeScript）",
+  "main": "dist/main.js",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "test": "echo \"(desktop) まだテストはありません（issue #1の設計を参照）\""
+  },
+  "dependencies": {
+    "@pi-kvm/protocol": "^0.0.1",
+    "react": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.1",
+    "@types/react": "^18.3.12",
+    "electron": "^33.2.0",
+    "typescript": "^5.7.3"
+  }
+}

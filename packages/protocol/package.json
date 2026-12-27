@@ -1,0 +1,16 @@
+{
+  "name": "@pi-kvm/protocol",
+  "version": "0.0.1",
+  "private": true,
+  "description": "KVMアプリ（メイン機）とPiデモンの間でやり取りするメッセージプロトコル",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "test": "tsc && node --test dist/index.test.js"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.3"
+  }
+}

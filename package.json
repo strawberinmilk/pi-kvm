@@ -1,0 +1,14 @@
+{
+  "name": "pi-kvm",
+  "version": "0.0.1",
+  "private": true,
+  "workspaces": [
+    "packages/protocol",
+    "apps/desktop"
+  ],
+  "scripts": {
+    "typecheck": "yarn --cwd packages/protocol typecheck && yarn --cwd apps/desktop typecheck",
+    "test": "yarn --cwd packages/protocol test && yarn --cwd apps/desktop test",
+    "build": "yarn --cwd packages/protocol build && yarn --cwd apps/desktop build"
+  }
+}
