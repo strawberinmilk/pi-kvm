@@ -296,8 +296,9 @@ class SetupHidTests(unittest.TestCase):
         startが成功すること。
         - functions へのシンボリックリンクが作られる（未リンクだとバインド時に
           「missing link to hid.kbd」となり /dev/hidg0/hidg1 が作られない）
-        - protocol には "report"/"boot" が入る（旧実装は "mouse"/"keyboard" を
-          書いていて実機f_hidは EIO＝printf: I/O error になる）
+        - protocol には実機f_hidが受理する数値が入る（キーボード=1、
+          マウス=2。issue #27）。旧実装の "mouse"/"boot" などの文字列は
+          実機f_hidは EIO＝printf: I/O error になる
         - report_desc にはバイナリのHID記述子が入る（先頭4バイトを検査）
         - UDCバインドまで完了する
         """
@@ -322,13 +323,14 @@ class SetupHidTests(unittest.TestCase):
                     os.path.realpath(link),
                     os.path.realpath(os.path.join(gadget_path, "functions", func)),
                 )
-            # protocol は f_hid が受理する値（boot/report）になっていること
+            # protocol は実機f_hidが受理する数値（issue #27）になっていること
             kbd_protocol = open(os.path.join(gadget_path, "functions", "hid.kbd", "protocol")).read()
             mouse_protocol = open(os.path.join(gadget_path, "functions", "hid.mouse", "protocol")).read()
-            self.assertIn(kbd_protocol.strip(), ("boot", "report"))
-            self.assertIn(mouse_protocol.strip(), ("boot", "report"))
+            self.assertEqual(kbd_protocol.strip(), "1")  # キーボード=1
+            self.assertEqual(mouse_protocol.strip(), "2")  # マウス=2
             self.assertNotIn("keyboard", mouse_protocol + kbd_protocol)
-            self.assertNotIn("mouse\n", mouse_protocol)  # "mouse"は不正値
+            self.assertNotIn("mouse", mouse_protocol)  # "mouse"は不正値
+            self.assertNotIn("boot", mouse_protocol + kbd_protocol)  # 文字列は不正値
             # report_desc はバイナリのHID記述子（先頭: Usage Page(Desktop)
             # + Usage のITEMで始まる。文字列のまま書いていないこと）
             kbd_desc = open(os.path.join(gadget_path, "functions", "hid.kbd", "report_desc"), "rb").read()
@@ -347,6 +349,26 @@ class SetupHidTests(unittest.TestCase):
             status = self._run("status", udc_dirs=udc_dir, configfs_dirs=configfs_root)
             self.assertEqual(status.returncode, 0, status.stderr)
             self.assertIn("バインド済み", status.stdout)
+
+    def test_issue27_protocol_attributes_are_numeric(self):
+        """issue #27の再現テスト: 実機のconfigfs f_hidは protocol 属性に
+        数値（キーボード=1、マウス=2）だけを受理し、文字列（"boot"/"report"）は
+        EIO＝printf: I/O error になる。startが成功し、protocolへ正しく
+        数値が書かれていること、protocolへの書込失敗が起きていないことを
+        実機相当の属性仕様で検証する。"""
+        with tempfile.TemporaryDirectory() as root:
+            udc_dir = self._make_fake_udc(root)
+            configfs_root = self._make_fake_configfs(root)
+            result = self._run("start", udc_dirs=udc_dir, configfs_dirs=configfs_root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # protocol への書込失敗が出ないこと（旧実装はI/O errorで中断した）
+            self.assertNotIn("I/O error", result.stdout + result.stderr)
+            self.assertNotIn("protocol への書き込みに失敗", result.stdout + result.stderr)
+            gadget_path = self._gadget_path(configfs_root)
+            kbd_protocol = open(os.path.join(gadget_path, "functions", "hid.kbd", "protocol")).read()
+            mouse_protocol = open(os.path.join(gadget_path, "functions", "hid.mouse", "protocol")).read()
+            self.assertEqual(kbd_protocol.strip(), "1")  # キーボード=bootプロトコル
+            self.assertEqual(mouse_protocol.strip(), "2")  # マウス=reportのみ
 
     def test_issue25_broken_state_start_is_idempotent(self):
         """issue #25のbroken状態からstartを2回実行しても両方成功し、

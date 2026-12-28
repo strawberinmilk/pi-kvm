@@ -3,8 +3,8 @@
 #
 # - configfsで複合HIDゴジェットを構成する。start/stopはどちらも冪等。
 # - HID関数の属性は実機カーネル（f_hid）の仕様に合わせる:
-#   protocol には "report"/"boot" のみ書ける（"keyboard"/"mouse" は
-#   書くと EIO＝printf: I/O error になる。issue #25）、
+#   protocol には数値を書く（キーボード=1、マウス=2。文字列は
+#   受け付けず EIO＝printf: I/O error になる。issue #25/#27）、
 #   report_desc にはバイナリのHID記述子そのものを書き、
 #   関数は configs/<config>/ へのシンボリックリンクで連結する。
 # - キーボード: bootプロトコル準拠の8バイトreport。usage/logical maximumを
@@ -165,20 +165,21 @@ do_start() {
 
   # HID関数2つ。functions/以下にmkdirするのが関数生成のトリガ。
   # キーボードが先に作られるため /dev/hidg0=キーボード、/dev/hidg1=マウスになる。
-  # 実機f_hidのprotocol属性が受理するのは "report" と "boot" のみ。
-  # "keyboard"/"mouse" を書くと EIO（printf: I/O error）になる（issue #25）。
-  # ここではbootプロトコル（キーボードはboot対応・マウスは非boot）を使い、
+  # 実機f_hidのprotocol属性は数値を受理する（キーボード=1、マウス=2）。
+  # "boot"/"report" などの文字列や "keyboard"/"mouse" を書くと
+  # EIO（printf: I/O error）になる（issue #25/#27）。
+  # ここではキーボードをbootプロトコル（1）、マウスをreportのみ（2）とし、
   # report_desc はバイナリで書く（f_hidはパース可能な記述子だけを受理する）。
   if [ ! -d "$KBD_FUNC" ]; then
     mkdir -p "$KBD_FUNC"
     write_kbd_report_desc
-    write_attr "$KBD_FUNC/protocol" boot
+    write_attr "$KBD_FUNC/protocol" 1 # プロトコルは数値（キーボード=1）。issue #27
     write_attr "$KBD_FUNC/report_length" 8
   fi
   if [ ! -d "$MOUSE_FUNC" ]; then
     mkdir -p "$MOUSE_FUNC"
     write_mouse_report_desc
-    write_attr "$MOUSE_FUNC/protocol" report
+    write_attr "$MOUSE_FUNC/protocol" 2 # プロトコルは数値（マウス=2）。issue #27
     write_attr "$MOUSE_FUNC/report_length" 6
   fi
 
