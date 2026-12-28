@@ -1,0 +1,76 @@
+name: Windows build
+
+# issue #8: Windows向けElectronビルドをartifactとして配布する。
+# 署名なしのportable zipを生成する（コード署名・インストーラは前提にしない）。
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+  pull_request:
+    paths:
+      - .github/workflows/windows-build.yml
+      - apps/desktop/**
+      - packages/protocol/**
+      - package.json
+      - yarn.lock
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Node.js をセットアップ
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: 依存のインストールとビルド
+        run: yarn install --frozen-lockfile
+
+      - name: 全パッケージをビルド
+        run: yarn build
+
+      - name: 配布用ディレクトリを構成
+        shell: bash
+        run: |
+          # desktop の dist/main/main.js は CommonJS で @pi-kvm/protocol を
+          # require するため、実行時に解決できるよう package.json + dist を
+          # node_modules に実体コピーする（symlink は zip に展開できない）。
+          rm -rf apps/desktop/node_modules/@pi-kvm/protocol
+          mkdir -p apps/desktop/node_modules/@pi-kvm/protocol
+          cp packages/protocol/package.json apps/desktop/node_modules/@pi-kvm/protocol/
+          cp -r packages/protocol/dist apps/desktop/node_modules/@pi-kvm/protocol/dist
+          # Electron実行ファイル（win32 x64）を apps/desktop 配下に配置する
+          # （electron の postinstall は dist を作成しないため明示的に配置）
+          cp node_modules/electron/dist/electron.exe apps/desktop/electron.exe
+
+      - name: 実行ファイルの存在確認
+        shell: bash
+        run: |
+          test -f apps/desktop/dist/main/main.js
+          test -f apps/desktop/dist/main/preload.js
+          test -f apps/desktop/dist/renderer.html
+          test -f apps/desktop/dist/renderer.js
+          test -f apps/desktop/electron.exe
+          test -f apps/desktop/node_modules/@pi-kvm/protocol/dist/index.js
+          echo "OK"
+
+      - name: 配布用 zip を作成
+        shell: pwsh
+        run: |
+          # 展開後そのまま electron.exe . で起動できるよう、
+          # zip 直下に package.json / dist / electron.exe / node_modules を置く
+          Compress-Archive -Path apps/desktop/package.json, apps/desktop/dist, apps/desktop/electron.exe, apps/desktop/node_modules -DestinationPath pi-kvm-windows-dist.zip
+
+      - name: artifact としてアップロード
+        uses: actions/upload-artifact@v4
+        with:
+          name: pi-kvm-windows-dist
+          path: pi-kvm-windows-dist.zip
+          if-no-files-found: error
