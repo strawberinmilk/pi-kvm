@@ -93,6 +93,44 @@ class SetupHidTests(unittest.TestCase):
             os.makedirs(os.path.join(gadget, sub), exist_ok=True)
         return configfs_root
 
+    def _make_issue25_configfs(self, root: str) -> str:
+        """実機で観測されたbroken状態（issue #25）を再現し、configfsルートを返す。
+
+        旧実装が中断したあとの状態:
+        - configs/c.1 は作成済み（bmAttributes, MaxPower, strings）
+        - functions/hid.kbd / hid.mouse も作成済み（dev, interval,
+          no_out_endpoint, protocol, report_desc, report_length, subclass）
+        - だが functions へのリンクは未作成・UDC未バインド
+          （protocol に "mouse" を書いてI/O errorになり中断していた）
+        """
+        configfs_root = os.path.join(root, "sys", "kernel", "config")
+        gadget = os.path.join(configfs_root, "usb_gadget", GADGET_NAME)
+        os.makedirs(gadget, exist_ok=True)
+        for name in ("idVendor", "idProduct", "bcdDevice", "bcdUSB", "UDC"):
+            open(os.path.join(gadget, name), "w").close()
+        os.makedirs(os.path.join(gadget, "strings"), exist_ok=True)
+        config_dir = os.path.join(gadget, "configs", "c.1")
+        os.makedirs(config_dir, exist_ok=True)
+        for name in ("bmAttributes", "MaxPower"):
+            open(os.path.join(config_dir, name), "w").close()
+        os.makedirs(os.path.join(config_dir, "strings"), exist_ok=True)
+        # 関数ディレクトリは作られているが未リンク（issue #25のbroken状態）
+        func_attrs = (
+            "dev",
+            "interval",
+            "no_out_endpoint",
+            "protocol",
+            "report_desc",
+            "report_length",
+            "subclass",
+        )
+        for func in ("hid.kbd", "hid.mouse"):
+            func_dir = os.path.join(gadget, "functions", func)
+            os.makedirs(func_dir, exist_ok=True)
+            for attr in func_attrs:
+                open(os.path.join(func_dir, attr), "w").close()
+        return configfs_root
+
     def _gadget_path(self, configfs_root: str) -> str:
         return os.path.join(configfs_root, "usb_gadget", GADGET_NAME)
 
@@ -251,6 +289,114 @@ class SetupHidTests(unittest.TestCase):
             self.assertIn(
                 UDC_NAME, open(os.path.join(gadget_path, "UDC")).read()
             )
+
+    def test_issue25_broken_state_start_succeeds_and_links_functions(self):
+        """issue #25の再現テスト: 実機で観測されたbroken状態
+        （configs/c.1とfunctionsは作れているが未リンク・UDC未バインド）で
+        startが成功すること。
+        - functions へのシンボリックリンクが作られる（未リンクだとバインド時に
+          「missing link to hid.kbd」となり /dev/hidg0/hidg1 が作られない）
+        - protocol には "report"/"boot" が入る（旧実装は "mouse"/"keyboard" を
+          書いていて実機f_hidは EIO＝printf: I/O error になる）
+        - report_desc にはバイナリのHID記述子が入る（先頭4バイトを検査）
+        - UDCバインドまで完了する
+        """
+        with tempfile.TemporaryDirectory() as root:
+            udc_dir = self._make_fake_udc(root)
+            configfs_root = self._make_issue25_configfs(root)
+            result = self._run("start", udc_dirs=udc_dir, configfs_dirs=configfs_root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # 旧実装のI/O error（"mouse"/"keyboard" をprotocolへ書いた）が
+            # 再現しないこと
+            self.assertNotIn("I/O error", result.stdout + result.stderr)
+            gadget_path = self._gadget_path(configfs_root)
+            config_dir = os.path.join(gadget_path, "configs", "c.1")
+            # functions へのリンクが作られていること
+            for func in ("hid.kbd", "hid.mouse"):
+                link = os.path.join(config_dir, func)
+                self.assertTrue(
+                    os.path.islink(link),
+                    f"{link} がシンボリックリンクになっていない",
+                )
+                self.assertEqual(
+                    os.path.realpath(link),
+                    os.path.realpath(os.path.join(gadget_path, "functions", func)),
+                )
+            # protocol は f_hid が受理する値（boot/report）になっていること
+            kbd_protocol = open(os.path.join(gadget_path, "functions", "hid.kbd", "protocol")).read()
+            mouse_protocol = open(os.path.join(gadget_path, "functions", "hid.mouse", "protocol")).read()
+            self.assertIn(kbd_protocol.strip(), ("boot", "report"))
+            self.assertIn(mouse_protocol.strip(), ("boot", "report"))
+            self.assertNotIn("keyboard", mouse_protocol + kbd_protocol)
+            self.assertNotIn("mouse\n", mouse_protocol)  # "mouse"は不正値
+            # report_desc はバイナリのHID記述子（先頭: Usage Page(Desktop)
+            # + Usage のITEMで始まる。文字列のまま書いていないこと）
+            kbd_desc = open(os.path.join(gadget_path, "functions", "hid.kbd", "report_desc"), "rb").read()
+            mouse_desc = open(os.path.join(gadget_path, "functions", "hid.mouse", "report_desc"), "rb").read()
+            self.assertEqual(kbd_desc[:4], b"\x05\x01\x09\x06")  # Keyboard usage
+            self.assertEqual(mouse_desc[:4], b"\x05\x01\x09\x02")  # Mouse usage
+            # 修正後の記述子の長さ（kbd 31バイト / mouse 59バイト）
+            self.assertEqual(len(kbd_desc), 31)
+            self.assertEqual(len(mouse_desc), 59)
+            # UDCバインドまで完了していること
+            self.assertIn(
+                UDC_NAME,
+                open(os.path.join(gadget_path, "UDC")).read(),
+            )
+            # statusはバインド済みと報告する
+            status = self._run("status", udc_dirs=udc_dir, configfs_dirs=configfs_root)
+            self.assertEqual(status.returncode, 0, status.stderr)
+            self.assertIn("バインド済み", status.stdout)
+
+    def test_issue25_broken_state_start_is_idempotent(self):
+        """issue #25のbroken状態からstartを2回実行しても両方成功し、
+        2回目にはリンク済み関数を再利用する（冪等）。"""
+        with tempfile.TemporaryDirectory() as root:
+            udc_dir = self._make_fake_udc(root)
+            configfs_root = self._make_issue25_configfs(root)
+            first = self._run("start", udc_dirs=udc_dir, configfs_dirs=configfs_root)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            second = self._run("start", udc_dirs=udc_dir, configfs_dirs=configfs_root)
+            self.assertEqual(second.returncode, 0, second.stderr)
+            gadget_path = self._gadget_path(configfs_root)
+            config_dir = os.path.join(gadget_path, "configs", "c.1")
+            self.assertTrue(os.path.islink(os.path.join(config_dir, "hid.kbd")))
+            self.assertTrue(os.path.islink(os.path.join(config_dir, "hid.mouse")))
+
+    def test_write_attr_failure_reports_path_and_value(self):
+        """configfs属性への書き込み失敗時に、どのパスへ何を書こうとしたか
+        がstderrに分かること（実機のjournalで原因を追えるように、issue #25）。
+        書き込み先をディレクトリにすると、rootでも書き込めないため
+        書込失敗を再現できる。"""
+        with tempfile.TemporaryDirectory() as root:
+            udc_dir = self._make_fake_udc(root)
+            configfs_root = self._make_fake_configfs(root)
+            gadget_path = self._gadget_path(configfs_root)
+            # bcdDevice の書き込み先をディレクトリにして失敗を再現
+            os.makedirs(os.path.join(gadget_path, "bcdDevice"), exist_ok=True)
+            result = self._run("start", udc_dirs=udc_dir, configfs_dirs=configfs_root)
+            self.assertNotEqual(result.returncode, 0)
+            stderr = result.stderr
+            # どのパスへ・どんな値を書こうとして失敗したかが分かる
+            self.assertIn("bcdDevice", stderr)
+            self.assertIn("0x0200", stderr)
+            self.assertIn(
+                os.path.join(gadget_path, "bcdDevice"), stderr
+            )
+            self.assertIn("書き込みに失敗", stderr)
+
+    def test_issue25_stop_removes_config_links(self):
+        """issue #25構成（リンク済み・バインド済み）のstopが成功し、
+        リンクとgadget構成が削除されること。"""
+        with tempfile.TemporaryDirectory() as root:
+            udc_dir = self._make_fake_udc(root)
+            configfs_root = self._make_fake_configfs(root)
+            start = self._run("start", udc_dirs=udc_dir, configfs_dirs=configfs_root)
+            self.assertEqual(start.returncode, 0, start.stderr)
+            gadget_path = self._gadget_path(configfs_root)
+            stopped = self._run("stop", udc_dirs=udc_dir, configfs_dirs=configfs_root)
+            self.assertEqual(stopped.returncode, 0, stopped.stderr)
+            self.assertFalse(os.path.exists(gadget_path))
 
     def test_no_udc_start_fails_with_overlay_hint(self):
         """UDCが1つも無い場合はdwc2 overlayの確認を促すメッセージで失敗する。"""

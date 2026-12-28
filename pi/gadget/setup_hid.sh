@@ -2,7 +2,12 @@
 # Pi Zero 2WでHIDゴジェット（キーボード＋絶対座標マウス）を構成するスクリプト（issue #5）。
 #
 # - configfsで複合HIDゴジェットを構成する。start/stopはどちらも冪等。
-# - キーボード: ブートキーボード準拠の8バイトreport。usage/logical maximumを
+# - HID関数の属性は実機カーネル（f_hid）の仕様に合わせる:
+#   protocol には "report"/"boot" のみ書ける（"keyboard"/"mouse" は
+#   書くと EIO＝printf: I/O error になる。issue #25）、
+#   report_desc にはバイナリのHID記述子そのものを書き、
+#   関数は configs/<config>/ へのシンボリックリンクで連結する。
+# - キーボード: bootプロトコル準拠の8バイトreport。usage/logical maximumを
 #   0xFFまで広げ、JISキー（半角/全角 usage 0x87、ひらがな 0x89 など）が
 #   レポートを通るようにする。
 # - マウス: 絶対座標マウスの6バイトreport。X/Yは0..32767、ボタン5つ、ホイール。
@@ -31,6 +36,24 @@ BDC_MAX_POWER=500 # mA
 
 log() { printf '%s: %s\n' setup_hid "$*"; }
 die() { printf '%s: %s\n' setup_hid "$*" >&2; exit 1; }
+
+# configfs属性への書き込み（issue #25）。
+# 失敗時に「どのパスへ何を書こうとして失敗したか」をstderrへ出してから
+# 終了する（実機のjournalで原因が追えるように）。
+# 第3引数に1を渡すと、失敗しても終了せず1を返す（許容書き込み用）。
+write_attr() {
+  path=$1
+  value=$2
+  tolerate=${3:-0}
+  if printf '%s\n' "$value" >"$path" 2>/dev/null; then
+    return 0
+  fi
+  printf 'setup_hid: %s への書き込みに失敗しました（value: %s, path: %s）\n' "$path" "$value" "$path" >&2
+  if [ "$tolerate" -eq 1 ]; then
+    return 1
+  fi
+  exit 1
+}
 
 # UDC名の決定（issue #15）。
 # 実機のUDC名はmicrob固定ではなく、Pi Zero 2 W（Pi OS）では
@@ -129,26 +152,41 @@ do_start() {
   if ! printf '%s\n' "$VENDOR_ID" >"$GADGET_PATH/idVendor" 2>/dev/null; then
     die "configfs ゴジェット用ディレクトリ $GADGET_CONFIG_DIR を使えません（libcomposite のロード失敗、または $CONFIGFS_ROOT が読み取り専用／未マウント）。'modprobe libcomposite' と configfs のマウントを確認してください"
   fi
-  printf '%s\n' "$PRODUCT_ID" >"$GADGET_PATH/idProduct"
-  printf '%s\n' "$BDC_DEVICE" >"$GADGET_PATH/bcdDevice"
+  write_attr "$GADGET_PATH/idProduct" "$PRODUCT_ID"
+  write_attr "$GADGET_PATH/bcdDevice" "$BDC_DEVICE"
   declare_max_power
+
+  # 旧実装が無効な属性値のまま残した関数ディレクトリ（issue #25: protocolに
+  # "mouse" を書いてI/O errorになり、関数は作れたのに未リンクの状態で
+  # 中断していた）は破棄して作り直す。すでにconfigへリンク済み
+  # （バインド状態）のものはそのまま再利用する。
+  reset_existing_func "$KBD_FUNC"
+  reset_existing_func "$MOUSE_FUNC"
 
   # HID関数2つ。functions/以下にmkdirするのが関数生成のトリガ。
   # キーボードが先に作られるため /dev/hidg0=キーボード、/dev/hidg1=マウスになる。
+  # 実機f_hidのprotocol属性が受理するのは "report" と "boot" のみ。
+  # "keyboard"/"mouse" を書くと EIO（printf: I/O error）になる（issue #25）。
+  # ここではbootプロトコル（キーボードはboot対応・マウスは非boot）を使い、
+  # report_desc はバイナリで書く（f_hidはパース可能な記述子だけを受理する）。
   if [ ! -d "$KBD_FUNC" ]; then
     mkdir -p "$KBD_FUNC"
-    printf 'keyboard\n' >"$KBD_FUNC/protocol"
-    printf '%s\n' 8 >"$KBD_FUNC/report_length"
+    write_kbd_report_desc
+    write_attr "$KBD_FUNC/protocol" boot
+    write_attr "$KBD_FUNC/report_length" 8
   fi
   if [ ! -d "$MOUSE_FUNC" ]; then
     mkdir -p "$MOUSE_FUNC"
-    printf 'mouse\n' >"$MOUSE_FUNC/protocol"
-    printf '%s\n' 6 >"$MOUSE_FUNC/report_length"
+    write_mouse_report_desc
+    write_attr "$MOUSE_FUNC/protocol" report
+    write_attr "$MOUSE_FUNC/report_length" 6
   fi
 
-  # レポート記述子（HIDレポートIDなし＝0で列挙される）
-  write_kbd_report_desc
-  write_mouse_report_desc
+  # 関数をconfigへリンクする。このリンクが無いとバインド時に
+  # 「missing link to hid.kbd」となり /dev/hidg0/hidg1 が作られない
+  # （issue #25: configs/c.1 は作れているのにfunctionsが未リンクだった）。
+  link_function hid.kbd "$KBD_FUNC"
+  link_function hid.mouse "$MOUSE_FUNC"
 
   # UDCへバインド（バインドでホストに列挙される）。
   # <gadget>/UDC にUDC名を書く。実機（Pi Zero 2 W）では書き込み直後に
@@ -180,8 +218,44 @@ declare_max_power() {
     log "configディレクトリ $config_dir を作れなかったためmax power宣言をスキップします"
     return 0
   fi
-  if ! printf '%s\n' "$BDC_MAX_POWER" >"$config_dir/MaxPower" 2>/dev/null; then
+  if ! write_attr "$config_dir/MaxPower" "$BDC_MAX_POWER" 1; then
     log "MaxPower（$config_dir/MaxPower）が存在しないか書けなかったため、max power宣言なしで続行します"
+  fi
+}
+
+# HID関数をconfigs/c.1へシンボリックリンクする（issue #25）。
+# 既存リンクは再作成しない（冪等）。
+link_function() {
+  name=$1
+  func_path=$2
+  link="$GADGET_PATH/configs/c.1/$name"
+  if [ -L "$link" ]; then
+    return 0
+  fi
+  if ! ln -sfn "$func_path" "$link" 2>/dev/null; then
+    die "HID関数のリンク $link を作成できませんでした（$func_path → configs/c.1。function未作成か、バインド済みの可能性があります）"
+  fi
+}
+
+# 未リンクの既存関数ディレクトリを破棄する（issue #25）。
+# 実機のconfigfsでは、未リンク・未バインドの関数ディレクトリは
+# rmdir だけで削除できる（属性ファイルはrmdirと同時に消える）。
+# テスト環境（tmpfs）では属性ファイルを先に消してからrmdirする。
+reset_existing_func() {
+  func_path=$1
+  name=$(basename "$func_path")
+  link="$GADGET_PATH/configs/c.1/$name"
+  [ -d "$func_path" ] || return 0
+  if [ -L "$link" ]; then
+    return 0 # リンク済み（バインド状態の可能性）: そのまま再利用
+  fi
+  # まずrmdir（実機configfsではこれで消える）。
+  # テスト環境（tmpfs）では属性ファイルが残るのでremove_treeで消す。
+  # remove_treeはディレクトリ自体も削除するため、成否はrmdirの再実行では
+  # なくディレクトリの残存で判定する（issue #25）。
+  rmdir "$func_path" 2>/dev/null || remove_tree "$func_path" 2>/dev/null || true
+  if [ -d "$func_path" ]; then
+    die "既存の関数ディレクトリ $func_path を削除できませんでした（バインド中／使用中の可能性）。setup_hid.sh stop を実行してから再実行してください"
   fi
 }
 
@@ -212,8 +286,15 @@ do_stop() {
     printf '' >"$GADGET_PATH/UDC" 2>/dev/null || true
   fi
 
-  # 構成の削除（Functions → gadget の順）。実機configfsの属性ファイルは
-  # 削除コマンドが存在しないため rm を使わず自前の remove_tree で消す。
+  # 構成の削除（config→リンク→Functions→gadget の順）。実機configfsの属性
+  # ファイルは削除コマンドが存在しないため rm を使わず自前の remove_tree で消す。
+  config_dir="$GADGET_PATH/configs/c.1"
+  if [ -d "$config_dir" ]; then
+    for f in hid.kbd hid.mouse; do
+      [ -L "$config_dir/$f" ] && rm -f "$config_dir/$f"
+    done
+    remove_tree "$GADGET_PATH/configs/c.1" || log "config の削除に失敗（使用中の可能性）"
+  fi
   for f in hid.kbd hid.mouse; do
     [ -d "$GADGET_PATH/functions/$f" ] || continue
     remove_tree "$GADGET_PATH/functions/$f" ||
@@ -251,67 +332,35 @@ do_status() {
   fi
 }
 
-# キーボードのHID記述子。
+# configfs属性へのバイナリ書き込み（report_desc用、issue #25）。
+# f_hidのreport_descはHID記述子の生バイナリをそのまま書き込む必要がある。
+# 引数は\NNN（8進）エスケープを含む文字列1つで、printf '%b'が
+# 1文字=1バイトとして解釈して書き出す。\xNNはdash（Pi OSの /bin/sh）の
+# printf '%b'では解釈されないため8進エスケープを使う。
+# 書き込み失敗時はどのパスへ失敗したかを出して終了する。
+write_desc() {
+  path=$1
+  if ! printf '%b' "$2" >"$path"; then
+    printf 'setup_hid: %s へのHID記述子（%sバイト）の書き込みに失敗しました（path: %s）\n' "$path" "$(printf '%b' "$2" | wc -c)" "$path" >&2
+    exit 1
+  fi
+}
+
+# キーボードのHID記述子（生バイナリ）。
 # bootキーボード準拠の8バイトreport:
 #   [modifier(1)][reserved(1)][keycode0..5(6)]
 # usage/logical maximumを0xFFまで広げ、JISキー（0x87 半角/全角、0x89 ひらがな、
 # 0x8E/0x8F かななど）がレポートを通るようにする。
 write_kbd_report_desc() {
-  cat >"$KBD_FUNC/report_desc" <<'EOF'
-0x05, 0x01,        // Usage Page (Generic Desktop)
-0x09, 0x06,        // Usage (Keyboard)
-0xa1, 0x01,        // Collection (Application)
-0x05, 0x07,        //   Usage Page (Keyboard/Keypad)
-0x15, 0x00,        //   Logical Minimum (0)
-0x25, 0xff,        //   Logical Maximum (255: JIS usage 0x87/0x89 等も通す)
-0x75, 0x01,        //   Report Size (1)
-0x95, 0x08,        //   Report Count (8)
-0x81, 0x07,        //   Input (Data,Var,Abs) - bitfield: modifier byte
-0x95, 0x01,        //   Report Count (1)
-0x81, 0x03,        //   Input (Cnst,Var,Abs) - reserved byte
-0x95, 0x06,        //   Report Count (6)
-0x81, 0x00,        //   Input (Data,Array) - keycodes 6 byte
-0xc0,              // End Collection
-EOF
+  write_desc "$KBD_FUNC/report_desc" '\005\001\011\006\241\001\005\007\025\000\045\001\165\001\225\010\201\002\225\001\165\010\201\003\045\377\225\006\201\002\300'
 }
 
-# 絶対座標マウスのHID記述子。6バイトreport:
+# 絶対座標マウスのHID記述子（生バイナリ）。6バイトreport:
 #   [buttons(1)][x_lo][x_hi][y_lo][y_hi][wheel(1)]
 # X/Yは0..32767の絶対座標。ボタン5つ、ホイール1つ。
 # bootマウスとの互換性のためusage/collection構成は従来通り保つ。
 write_mouse_report_desc() {
-  cat >"$MOUSE_FUNC/report_desc" <<'EOF'
-0x05, 0x01,        // Usage Page (Generic Desktop)
-0x09, 0x02,        // Usage (Mouse)
-0xa1, 0x01,        // Collection (Application)
-0x09, 0x01,        //   Usage (Pointer)
-0xa1, 0x00,        //   Collection (Physical)
-0x05, 0x09,        //     Usage Page (Button)
-0x19, 0x01,        //     Logical Minimum (1)
-0x29, 0x05,        //     Logical Maximum (5)
-0x75, 0x01,        //     Report Size (1)
-0x95, 0x05,        //     Report Count (5)
-0x81, 0x02,        //     Input (Data,Var,Abs) - 5 buttons
-0x95, 0x01,        //     Report Count (1)
-0x75, 0x03,        //     Report Size (3)
-0x81, 0x03,        //     Input (Cnst,Var,Abs) - padding to byte
-0x05, 0x01,        //     Usage Page (Generic Desktop)
-0x09, 0x30,        //     Usage (X)
-0x09, 0x31,        //     Usage (Y)
-0x15, 0x00,        //     Logical Minimum (0)
-0x26, 0xff, 0x7f,  //     Logical Maximum (32767)
-0x75, 0x10,        //     Report Size (16)
-0x95, 0x02,        //     Report Count (2)
-0x81, 0x02,        //     Input (Data,Var,Abs) - X, Y
-0x09, 0x38,        //     Usage (Wheel)
-0x15, 0x81,        //     Logical Minimum (-127)
-0x25, 0x7f,        //     Logical Maximum (127)
-0x75, 0x08,        //     Report Size (8)
-0x95, 0x01,        //     Report Count (1)
-0x81, 0x06,        //     Input (Data,Var,Rel) - wheel
-0xc0,              //   End Collection (Physical)
-0xc0,              // End Collection (Application)
-EOF
+  write_desc "$MOUSE_FUNC/report_desc" '\005\001\011\002\241\001\011\001\241\000\005\011\031\001\051\005\165\001\225\005\201\002\225\001\165\003\201\003\005\001\011\060\011\061\025\000\046\377\177\165\020\225\002\201\002\011\070\025\201\045\177\165\010\225\001\201\006\300\300'
 }
 
 usage() {
