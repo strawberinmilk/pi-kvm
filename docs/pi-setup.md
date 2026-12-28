@@ -172,6 +172,8 @@ overlayfsで書き込み可能にする。
 | `/sys/class/udc/` が空 | dwc2 overlay 未有効化。`config.txt` の `dtoverlay=dwc2`（`[all]` セクション）と `cmdline.txt` の `modules-load=dwc2` を確認 |
 | `setup_hid.sh: UDC が見つかりません` | dwc2 overlay 未有効化。上記同上。`/sys/class/udc/` に実機名でエントリがあるのに選ばれない場合は環境変数 `PI_KVM_UDC=<UDC名>` で明示できる |
 | `setup_hid.sh: UDCが複数検出されました` | `PI_KVM_UDC=<UDC名>` でどれを使うか明示して再実行 |
+| `setup_hid.sh: configfsでゴジェットを構成できません`（`/sys/kernel/config/usb_gadget` が無い） | libcomposite 未ロード。`sudo modprobe libcomposite` で解消する。`setup_hid.sh` はstart時に自身でロードを試みるが、modules-loadに追加したい場合は `/etc/modules-load.d/pi-kvm.conf` に `libcomposite` を書く |
+| `status` に「UDC は存在しますが、configfsが利用できません」と出る | libcomposite 未ロードが原因。上記同上 |
 | 操作対象PCで何も列挙されない | `systemctl status pi-kvm-gadget.service`。UDCへのバインド失敗を確認 |
 | キー入力が届かない | `/dev/hidg*` の権限。`sudo /usr/local/lib/pi-kvm/setup_hid.sh status`、udevルールの reload（`sudo udevadm control --reload`） |
 | mDNSで見つからない | `sudo systemctl restart avahi-daemon`。メイン機と同じサブネットであること |
