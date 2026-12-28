@@ -25,29 +25,39 @@ Raspberry Pi Zero 2Wをpi-kvmのKVMデバイスとして構築する手順書。
 2. ブートパーティションの `rootfs` に以下を追記する（`cmdline.txt` を1行編集）:
 
    ```
-   modules-load=dwc2,g_hiby,g_ether
+   modules-load=dwc2
    ```
 
    ※ dwc2はUSBゴジェット（gadget）を有効化するoverlay。
-   `g_hid` は自動では読み込まれないため、gadget構成時にカーネルが
-   必要な機能モジュールを読み込む。実機では `dwc2` だけで足りるか
-   もしくは `g_fs_*` 系の手動読み込みが必要な場合がある（実機確認項目）。
+   実機（Pi Zero 2 W・Pi OS）では **`modules-load=dwc2` だけで足りた**。
+   `g_ether`（Ethernet gadget）を追加するとHIDの2インターフェースのみ
+   列挙という要件に反するため追加しない。`g_hiby` というモジュールは
+   存在しない（記載例の誤記）。gadget構成時にカーネルが必要モジュールを
+   読み込む。
 
-3. `/boot/config.txt` にdwc2 overlayを有効化する（`microb` UDCを作るために必要）:
+3. `/boot/config.txt` にdwc2 overlayを有効化する（UDCを作るために必要）:
 
    ```
    dtoverlay=dwc2
    ```
 
+   ※ **`[all]` セクションに書くこと**。既存の `[cm5]` 等のモデル別
+   セクション（`dr_mode=host` などを含む）は Pi Zero 2 W には効かない。
+   Zero 2 Wにはモデル別セクションは不要で、`[all]` への追記でよい。
+
 4. 起動後、UDCが作られることを確認する:
 
    ```sh
    ls /sys/class/udc/
-   # -> microb （または microusb-udc.10000000.usb-otg 等）
+   # -> 3f980000.usb （Pi Zero 2 W・Pi OS 実例。モデルごとに名前が異なる）
    ```
 
    `/sys/class/udc/` が空なら dwc2 overlay が有効になっていない。
    `cmdline.txt` と `config.txt` を確認し、再起動する。
+
+   UDC名はモデルごとに異なるため、pi-kvm側は `microb` などの固定値を
+   使わず `/sys/class/udc/` から自動検出する（`setup_hid.sh` と
+   `install.sh` の `udc_state_path` 生成）。
 
 ## 2. WiFi設定
 
@@ -159,8 +169,9 @@ overlayfsで書き込み可能にする。
 
 | 症状 | 原因と対処 |
 |---|---|
-| `/sys/class/udc/` が空 | dwc2 overlay 未効用。`config.txt` の `dtoverlay=dwc2` と `cmdline.txt` の `modules-load=dwc2` を確認 |
-| `setup_hid.sh: UDC microb が見つかりません` | 上記同上。UDC名 differing machine では `setup_hid.sh` 冒頭の `UDC` を変更 |
+| `/sys/class/udc/` が空 | dwc2 overlay 未有効化。`config.txt` の `dtoverlay=dwc2`（`[all]` セクション）と `cmdline.txt` の `modules-load=dwc2` を確認 |
+| `setup_hid.sh: UDC が見つかりません` | dwc2 overlay 未有効化。上記同上。`/sys/class/udc/` に実機名でエントリがあるのに選ばれない場合は環境変数 `PI_KVM_UDC=<UDC名>` で明示できる |
+| `setup_hid.sh: UDCが複数検出されました` | `PI_KVM_UDC=<UDC名>` でどれを使うか明示して再実行 |
 | 操作対象PCで何も列挙されない | `systemctl status pi-kvm-gadget.service`。UDCへのバインド失敗を確認 |
 | キー入力が届かない | `/dev/hidg*` の権限。`sudo /usr/local/lib/pi-kvm/setup_hid.sh status`、udevルールの reload（`sudo udevadm control --reload`） |
 | mDNSで見つからない | `sudo systemctl restart avahi-daemon`。メイン機と同じサブネットであること |

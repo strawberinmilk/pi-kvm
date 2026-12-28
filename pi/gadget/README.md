@@ -17,7 +17,9 @@ setup_hid.sh stop    # バインドを解除して構成を破棄（冪等）
 setup_hid.sh status  # 現状を表示
 ```
 
-- 対象UDC: Pi Zero 2Wの `microb`（dwc2）。`/sys/class/udc` を見て自動判定する。
+- 対象UDC: dwc2が作るUDCを `/sys/class/udc` から自動検出する
+  （実機名はモデルごとに異なる。例: Pi Zero 2 W では `3f980000.usb`。
+  `microb` 固定ではない）。複数検出時・上書きは環境変数 `PI_KVM_UDC`。
 - VID/PIDは汎用値（`0x0525` / `0x4750`）を使い、実在メーカーを騙さない。
 - bus-powered前提で `MaxPower 500` mAを宣言する。
 - 構成するのはHIDの2インターフェースのみ。ストレージ・ネットワーク・シリアル等は作らない。
