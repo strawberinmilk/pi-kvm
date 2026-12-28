@@ -370,6 +370,30 @@ class SetupHidTests(unittest.TestCase):
             self.assertEqual(kbd_protocol.strip(), "1")  # キーボード=bootプロトコル
             self.assertEqual(mouse_protocol.strip(), "2")  # マウス=reportのみ
 
+    def test_issue29_keyboard_boot_subclass(self):
+        """issue #29の再現テスト: ホスト側でboot keyboardとして扱われるには
+        bInterfaceSubClass=1（Boot）が必要。start成功後、
+        hid.kbd/subclass に 1 が書かれていること。
+        マウス（reportのみ・absolute）はSubClass 0 のままでよい（未設定）。"""
+        with tempfile.TemporaryDirectory() as root:
+            udc_dir = self._make_fake_udc(root)
+            configfs_root = self._make_fake_configfs(root)
+            result = self._run("start", udc_dirs=udc_dir, configfs_dirs=configfs_root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            gadget_path = self._gadget_path(configfs_root)
+            kbd_subclass = open(
+                os.path.join(gadget_path, "functions", "hid.kbd", "subclass")
+            ).read()
+            self.assertEqual(kbd_subclass.strip(), "1")  # boot keyboard
+            # マウスはSubClass未設定（0のまま・reportのみ）
+            mouse_subclass = os.path.join(
+                gadget_path, "functions", "hid.mouse", "subclass"
+            )
+            self.assertFalse(
+                os.path.exists(mouse_subclass),
+                "マウスにsubclassを書いていない（デフォルト0のままでよい）",
+            )
+
     def test_issue25_broken_state_start_is_idempotent(self):
         """issue #25のbroken状態からstartを2回実行しても両方成功し、
         2回目にはリンク済み関数を再利用する（冪等）。"""

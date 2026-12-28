@@ -12,6 +12,7 @@ from pi_kvm.config import (
     DEFAULT_AUTH_TIMEOUT,
     DEFAULT_HIDG_KBD,
     DEFAULT_HIDG_MOUSE,
+    DEFAULT_HOST,
     DEFAULT_PORT,
     ConfigError,
     is_allowed_ip,
@@ -41,6 +42,7 @@ class LoadConfigTests(unittest.TestCase):
         """最小限の設定で既定値が適用されること。"""
         path = _write_config({"token": "abc"})
         config = load_config(path)
+        self.assertEqual(config.host, DEFAULT_HOST)
         self.assertEqual(config.port, DEFAULT_PORT)
         self.assertEqual(config.token, "abc")
         self.assertEqual(config.auth_timeout, DEFAULT_AUTH_TIMEOUT)
@@ -51,6 +53,7 @@ class LoadConfigTests(unittest.TestCase):
     def test_full_config(self):
         path = _write_config(
             {
+                "host": "127.0.0.1",
                 "port": 9000,
                 "token": "xyz",
                 "auth_timeout": 2.5,
@@ -61,6 +64,7 @@ class LoadConfigTests(unittest.TestCase):
             }
         )
         config = load_config(path)
+        self.assertEqual(config.host, "127.0.0.1")
         self.assertEqual(config.port, 9000)
         self.assertEqual(config.auth_timeout, 2.5)
         self.assertEqual(config.hidg_kbd, "/tmp/fake-kbd")
@@ -104,6 +108,18 @@ class LoadConfigTests(unittest.TestCase):
         path = _write_config({"token": "a", "allowed_ips": ["not-an-ip"]})
         with self.assertRaises(ConfigError):
             load_config(path)
+
+    def test_bad_host(self):
+        """hostはIPのみ許容（ホスト名や不正IPは拒否）。"""
+        for bad in ("localhost", "1.2.3.999", "", 8765):
+            path = _write_config({"token": "a", "host": bad})
+            with self.assertRaises(ConfigError):
+                load_config(path)
+
+    def test_default_host(self):
+        """hostの既定値は0.0.0.0（LAN全体にlisten、実質の制限はallowed_ips）。"""
+        path = _write_config({"token": "a"})
+        self.assertEqual(load_config(path).host, "0.0.0.0")
 
 
 class AllowedIpTests(unittest.TestCase):
