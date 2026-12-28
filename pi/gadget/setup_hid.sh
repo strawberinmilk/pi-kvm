@@ -5,6 +5,8 @@
 # - HID関数の属性は実機カーネル（f_hid）の仕様に合わせる:
 #   protocol には数値を書く（キーボード=1、マウス=2。文字列は
 #   受け付けず EIO＝printf: I/O error になる。issue #25/#27）、
+#   subclass はキーボードのみ1（Boot）を書く。マウスは report-only の
+#   絶対座標マウスなので0（非Boot）のまま（issue #29）。
 #   report_desc にはバイナリのHID記述子そのものを書き、
 #   関数は configs/<config>/ へのシンボリックリンクで連結する。
 # - キーボード: bootプロトコル準拠の8バイトreport。usage/logical maximumを
@@ -170,10 +172,13 @@ do_start() {
   # EIO（printf: I/O error）になる（issue #25/#27）。
   # ここではキーボードをbootプロトコル（1）、マウスをreportのみ（2）とし、
   # report_desc はバイナリで書く（f_hidはパース可能な記述子だけを受理する）。
+  # キーボードには subclass=1（Boot）を明示し、ホスト側で
+  # bInterfaceSubClass=Boot として扱わせる（issue #29）。
   if [ ! -d "$KBD_FUNC" ]; then
     mkdir -p "$KBD_FUNC"
     write_kbd_report_desc
     write_attr "$KBD_FUNC/protocol" 1 # プロトコルは数値（キーボード=1）。issue #27
+    write_attr "$KBD_FUNC/subclass" 1 # bInterfaceSubClass=Boot（1）。boot keyboardとして列挙させるため（issue #29）
     write_attr "$KBD_FUNC/report_length" 8
   fi
   if [ ! -d "$MOUSE_FUNC" ]; then

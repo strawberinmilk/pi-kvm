@@ -12,6 +12,8 @@ import tempfile
 import threading
 import time
 import unittest
+from dataclasses import replace
+from unittest import mock
 
 from pi_kvm import config as config_mod
 from pi_kvm import protocol
@@ -286,6 +288,101 @@ class FailsafeTests(_ServerTestBase):
         self._thread.join(timeout=5.0)
         self._assert_release_all()
         sock.close()
+
+
+class HostBindingTests(unittest.TestCase):
+    """listen先ホスト: config.host が既定、host引数で明示上書き（issue #29）。"""
+
+    def _run_server(self, cfg, host=None):
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        kbd = os.path.join(tmpdir.name, "kbd.bin")
+        mouse = os.path.join(tmpdir.name, "mouse.bin")
+        for path in (kbd, mouse):
+            open(path, "wb").close()
+        cfg = replace(cfg, hidg_kbd=kbd, hidg_mouse=mouse)
+        server = server_mod.KvmServer(cfg, host=host)
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5.0)
+        self.addCleanup(server.stop)
+        deadline = time.monotonic() + 3.0
+        while server.port is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return server
+
+    def _make_config(self, **kwargs):
+        return config_mod.Config(token="secret-token", auth_timeout=AUTH_TIMEOUT, **kwargs)
+
+    def test_explicit_host_overrides_config(self):
+        cfg = self._make_config(udc_state_path="/nonexistent/udc_state")
+        server = self._run_server(cfg, host="127.0.0.1")
+        self.assertEqual(server._server_socket.getsockname()[0], "127.0.0.1")
+
+    def test_default_host_from_config_is_used(self):
+        # config.host 既定（0.0.0.0）で listen できること（issue #29 のLAN接続）。
+        cfg = self._make_config(udc_state_path="/nonexistent/udc_state")
+        self.assertEqual(cfg.host, config_mod.DEFAULT_HOST)
+        server = self._run_server(cfg)
+        self.assertEqual(server._server_socket.getsockname()[0], config_mod.DEFAULT_HOST)
+
+
+class UdcAutoDetectTests(unittest.TestCase):
+    """UDC状態パスの解決: 設定値优先・自動検出・候補0/複数（issue #29）。"""
+
+    def _make_config(self, **kwargs):
+        return config_mod.Config(token="secret-token", auth_timeout=AUTH_TIMEOUT, **kwargs)
+
+    def test_configured_path_is_preferred(self):
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        path = os.path.join(tmpdir.name, "udc_state")
+        open(path, "w").close()
+        cfg = self._make_config(
+            hidg_kbd=os.path.join(tmpdir.name, "kbd.bin"),
+            hidg_mouse=os.path.join(tmpdir.name, "mouse.bin"),
+            udc_state_path=path,
+        )
+        server = server_mod.KvmServer(cfg)
+        self.assertEqual(server._resolve_udc_state_path(), path)
+
+    def test_empty_path_autodetects_single_udc(self):
+        # 空設定なら /sys/class/udc/*/state が1つだけ見つかればそれを使う。
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        cfg = self._make_config(
+            hidg_kbd=os.path.join(tmpdir.name, "kbd.bin"),
+            hidg_mouse=os.path.join(tmpdir.name, "mouse.bin"),
+            udc_state_path="",
+        )
+        server = server_mod.KvmServer(cfg)
+        with mock.patch.object(server_mod.glob, "glob", return_value=["/fake/udc/state"]):
+            self.assertEqual(server._resolve_udc_state_path(), "/fake/udc/state")
+
+    def test_unreadable_configured_path_falls_back_to_autodetect(self):
+        # 設定済みでも読めなければ警告して自動検出にフォールバックする。
+        cfg = self._make_config(
+            hidg_kbd="/nonexistent/kbd.bin",
+            hidg_mouse="/nonexistent/mouse.bin",
+            udc_state_path="/nonexistent/udc_state",
+        )
+        server = server_mod.KvmServer(cfg)
+        with mock.patch.object(server_mod.glob, "glob", return_value=["/fake/udc/state"]):
+            self.assertEqual(server._resolve_udc_state_path(), "/fake/udc/state")
+
+    def test_no_or_multiple_udc_candidates_returns_none(self):
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        cfg = self._make_config(
+            hidg_kbd=os.path.join(tmpdir.name, "kbd.bin"),
+            hidg_mouse=os.path.join(tmpdir.name, "mouse.bin"),
+            udc_state_path="",
+        )
+        server = server_mod.KvmServer(cfg)
+        with mock.patch.object(server_mod.glob, "glob", return_value=[]):
+            self.assertIsNone(server._resolve_udc_state_path())
+        with mock.patch.object(server_mod.glob, "glob", return_value=["/a", "/b"]):
+            self.assertIsNone(server._resolve_udc_state_path())
 
 
 class AllowedIpTests(unittest.TestCase):

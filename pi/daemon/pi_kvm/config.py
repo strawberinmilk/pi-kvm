@@ -4,6 +4,9 @@
 設定例は pi/daemon/pi_kvm.conf.example を参照。
 
 フィールド:
+- host: バインドするローカルアドレス（既定"0.0.0.0"＝LAN全体にlisten）。
+  127.0.0.1だけだとメイン機（Electron）からLAN経由で接続できない（issue #29）。
+  実質的な接続元制限は allowed_ips が担う
 - port: TCPサーバの待ち受けポート（既定8765）
 - token: 認証トークン（平文）。token_file とどちらか一方のみ指定可
 - token_file: 認証トークンを書いたファイルのパス（末尾の空白・改行は除去）
@@ -13,7 +16,7 @@
 - hidg_kbd: キーボードHIDゴジェットデバイスのパス（既定/dev/hidg0）
 - hidg_mouse: 絶対座標マウスHIDゴジェットデバイスのパス（既定/dev/hidg1）
 - udc_state_path: UDC状態（configured/suspended等）を書いたファイルのパス。
-  空ならSTATUS通知を行わない
+  空なら起動時に /sys/class/udc を自動検出する（issue #29）
 """
 
 from __future__ import annotations
@@ -23,6 +26,9 @@ import json
 import os
 from dataclasses import dataclass, field
 
+# 既定は 0.0.0.0（LAN全体に listen）。127.0.0.1 だけだとメイン機から LAN 経由で
+# 接続できない（issue #29）。実質的な接続元制限は allowed_ips が担う。
+DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8765
 DEFAULT_AUTH_TIMEOUT = 5.0
 DEFAULT_HIDG_KBD = "/dev/hidg0"
@@ -37,6 +43,7 @@ class ConfigError(ValueError):
 class Config:
     """デーモン設定（読み込み後に確定した値）。"""
 
+    host: str = DEFAULT_HOST
     port: int = DEFAULT_PORT
     token: str = ""
     auth_timeout: float = DEFAULT_AUTH_TIMEOUT
@@ -44,6 +51,19 @@ class Config:
     hidg_kbd: str = DEFAULT_HIDG_KBD
     hidg_mouse: str = DEFAULT_HIDG_MOUSE
     udc_state_path: str = ""
+
+
+def _parse_host(raw: object) -> str:
+    """host 文字列を検証する。不正なら ConfigError。"""
+    if not isinstance(raw, str):
+        raise ConfigError("hostは文字列でなければなりません")
+    if not raw.strip():
+        raise ConfigError("hostは空にできません")
+    try:
+        ipaddress.ip_address(raw.strip())
+    except ValueError as exc:
+        raise ConfigError(f"hostが不正です: {raw!r}（{exc}）") from exc
+    return raw.strip()
 
 
 def _parse_allowed_ips(raw: object) -> tuple[ipaddress._BaseNetwork, ...]:
@@ -104,6 +124,7 @@ def load_config(path: str) -> Config:
         raise ConfigError(f"auth_timeoutが0以下です: {auth_timeout}")
 
     return Config(
+        host=_parse_host(data.get("host", DEFAULT_HOST)),
         port=port,
         token=resolved_token,
         auth_timeout=auth_timeout,

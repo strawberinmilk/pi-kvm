@@ -1,9 +1,10 @@
 {
+  "host": "0.0.0.0",
   "port": 8765,
   "token": "CHANGE_ME_ランダムな文字列",
   "auth_timeout": 5.0,
   "allowed_ips": ["192.0.2.0/24"],
   "hidg_kbd": "/dev/hidg0",
   "hidg_mouse": "/dev/hidg1",
-  "udc_state_path": "/sys/class/udc/microusb-udc.10000000.usb-otg/state"
+  "udc_state_path": ""
 }

@@ -10,8 +10,11 @@ pi_kvm/protocol.py のバイナリフレームプロトコルでやり取りす�
 - 接続後、auth_timeout秒（既定5秒）以内にHELLO（トークン）が届かないと切断。
   トークンは定数時間比較（hmac.compare_digest）。一致でHELLO_OK、
   不一致ならERRORを送って切断。認証前のKBD/MOUSE_ABSもERRORで切断。
-- 認証が通ると、UDC状態ファイル（設定でパス指定）を読み、
+- 認証が通ると、UDC状態ファイルを読み、
   その内容（UTF-8文字列）をSTATUSフレームのpayloadとして送る。
+  udc_state_path が空または読めない場合は /sys/class/udc を自動検出する
+  （実機のUDC名はボードごとに違うため、設定ファイルに固定名を書くと
+  食い違う。issue #29）。
 - heartbeat: クライアントから1秒間データが途絶えると、全キー／全ボタンを
   離すHIDレポートを送る（接続は維持）。
 - RELEASE_ALLフレーム受信、クライアント切断、サーバ停止（SIGTERM）しても
@@ -24,6 +27,7 @@ pi_kvm/protocol.py のバイナリフレームプロトコルでやり取りす�
 
 from __future__ import annotations
 
+import glob
 import hmac
 import logging
 import socket
@@ -48,9 +52,11 @@ ERROR_CONNECTION_BUSY = "他のクライアントが接続中です"
 class KvmServer:
     """単一接続のKVM TCPサーバ。"""
 
-    def __init__(self, config: Config, host: str = "127.0.0.1") -> None:
+    def __init__(self, config: Config, host: str | None = None) -> None:
+        # host は既定で config.host を使う（既定 0.0.0.0 でLANから listen 可、issue #29）。
+        # 引数 host はテスト等のための明示指定。
         self._config = config
-        self._host = host
+        self._host = host if host is not None else config.host
         self._stop_event = threading.Event()
         self._server_socket: socket.socket | None = None
         self._bound_port: int | None = None
@@ -216,10 +222,31 @@ class KvmServer:
         self._send_status(conn)
         return True
 
+    def _resolve_udc_state_path(self) -> str | None:
+        """UDC状態ファイルのパスを決める。設定値があればそれ、なければ自動検出（issue #29）。
+
+        実機のUDC名はボードごとに違う（例: Pi Zero 2 W は 3f980000.usb）ため、
+        設定ファイルに固定名を書くと食い違う。空・読めない場合は
+        /sys/class/udc/<udc名>/state を1つだけ見つかればそれを使う。
+        """
+        configured = self._config.udc_state_path
+        if configured:
+            try:
+                with open(configured, "r", encoding="utf-8"):
+                    pass
+                return configured
+            except OSError as exc:
+                logger.warning("udc_state_pathが読めません: %s（%s）。自動検出します", configured, exc)
+        matches = sorted(glob.glob("/sys/class/udc/*/state"))
+        if len(matches) == 1:
+            return matches[0]
+        logger.info("UDC状態ファイルを自動検出できませんでした（候補 %d 個）。STATUS通知をスキップします", len(matches))
+        return None
+
     def _send_status(self, conn: socket.socket) -> None:
         """UDC状態ファイルを読み、STATUSフレームとして送る。読めなければスキップ。"""
-        path = self._config.udc_state_path
-        if not path:
+        path = self._resolve_udc_state_path()
+        if path is None:
             return
         try:
             with open(path, "r", encoding="utf-8") as f:

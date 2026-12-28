@@ -42,7 +42,7 @@ def main(argv: list[str] | None = None) -> int:
         logging.getLogger("pi_kvm").error("設定を読み込めません: %s", exc)
         return 1
 
-    server = KvmServer(config)
+    server = KvmServer(config)  # bind先は config.host（既定 0.0.0.0。issue #29）
 
     def _on_signal(signum: int, frame: object) -> None:
         logging.getLogger("pi_kvm").info("シグナル %s を受けたため停止します", signum)
