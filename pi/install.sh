@@ -38,6 +38,43 @@ print_config_template() {
   cat "$src_dir/pi_kvm.conf.example"
 }
 
+# 実機のUDC名を検出する（issue #15）。
+# /sys/class/udc/ にエントリが1つだけあればその名前、
+# 0個でも複数でも空（検出不能）を返す。複数なら明示が必要。
+detect_udc() {
+  udc_dir=/sys/class/udc
+  [ -d "$udc_dir" ] || return 0
+  names=""
+  n=0
+  for d in "$udc_dir"/*; do
+    [ -d "$d" ] || continue
+    n=$((n + 1))
+    names="$names $(basename "$d")"
+  done
+  if [ "$n" -eq 1 ]; then
+    printf '%s' "${names# }"
+  fi
+}
+
+# 実環境のUDC名で設定を生成する（issue #15）。
+# テンプレートの udc_state_path を検出したUDC名に差し替える。
+# 検出できない場合は空文字（daemonはSTATUS通知を行わない）にする。
+# ※ --print-config はテンプレートそのままを出力する（テストで一致を確認）。
+generate_config() {
+  src_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/../pi/daemon" && pwd)
+  udc=$(detect_udc)
+  if [ -n "$udc" ]; then
+    state_path="/sys/class/udc/$udc/state"
+    sed "s#\"udc_state_path\": \".*\"#\"udc_state_path\": \"$state_path\"#" \
+      "$src_dir/pi_kvm.conf.example"
+  else
+    sed 's#"udc_state_path": ".*"#"udc_state_path": ""#' \
+      "$src_dir/pi_kvm.conf.example"
+    echo "# 注意: UDCを自動検出できませんでした（dwc2 overlay未有効化の可能性）。" \
+      "# udc_state_path は空です。dwc2有効化後に実機名で設定してください" >&2
+  fi
+}
+
 case "${1:-}" in
   --print-config)
     print_config_template
@@ -87,7 +124,7 @@ chmod 0644 /etc/systemd/system/pi-kvm-gadget.service /etc/systemd/system/pi-kvm.
 
 # --- daemon 設定の生成（既存設定は絶対に上書きしない） ---
 if [ ! -f "$CONF_PATH" ]; then
-  print_config_template > "$CONF_PATH"
+  generate_config > "$CONF_PATH"
   chmod 0600 "$CONF_PATH"
   echo "設定を生成しました: $CONF_PATH"
   echo ""

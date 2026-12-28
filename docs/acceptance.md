@@ -15,7 +15,8 @@ pi-kvmの実機受け入れ確認項目。セットアップ手順は
 
 ## Pi側
 
-- [ ] `ls /sys/class/udc/` でUDC（`microb` 等）が列挙される
+- [ ] `ls /sys/class/udc/` でUDCが列挙される
+      （実機名はモデルごとに異なる。Pi Zero 2 W の例: `3f980000.usb`）
 - [ ] `sudo /usr/local/lib/pi-kvm/setup_hid.sh status` で
       `/dev/hidg0`（キーボード）と `/dev/hidg1`（マウス）がroot所有で存在する
 - [ ] `systemctl status pi-kvm-gadget.service` と `pi-kvm.service` が

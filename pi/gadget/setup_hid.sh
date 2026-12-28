@@ -18,10 +18,7 @@ set -eu
 
 CONFIGFS_ROOT=/sys/kernel/config
 GADGET_NAME=pi_kvm
-UDC=microb
-GADGET_PATH="$CONFIGFS_ROOT/udc/$UDC/gadgets/$GADGET_NAME"
-KBD_FUNC="$GADGET_PATH/functions/hid.kbd"
-MOUSE_FUNC="$GADGET_PATH/functions/hid.mouse"
+UDC_DIR=/sys/class/udc
 
 # vendor 0x0525 / product 0x4750 は「nop-old-id」として広く使われる汎用値。
 # 実在メーカーのIDは使わない。
@@ -32,9 +29,43 @@ BDC_MAX_POWER=500 # mA
 log() { printf '%s: %s\n' setup_hid "$*"; }
 die() { printf '%s: %s\n' setup_hid "$*" >&2; exit 1; }
 
-# UDCが存在するか（dwc2 overlayが無効ならmicrobは作られない）
+# UDC名の決定（issue #15）。
+# 実機のUDC名はmicrob固定ではなく、Pi Zero 2 W（Pi OS）では
+# 3f980000.usb などモデルごとに異なる。/sys/class/udc/ から自動検出し、
+# 明示したい場合は環境変数 PI_KVM_UDC で上書きする。
+#  - 複数UDCが存在しPI_KVM_UDCが未設定ならエラー（どれを使うか判断できない）
+#  - UDCが1つも無い場合は空文字を返す（startは失敗、stop/statusは正常系）
+resolve_udc() {
+  if [ -n "${PI_KVM_UDC:-}" ]; then
+    printf '%s' "$PI_KVM_UDC"
+    return 0
+  fi
+  [ -d "$UDC_DIR" ] || return 0
+  names=""
+  n=0
+  for d in "$UDC_DIR"/*; do
+    [ -d "$d" ] || continue
+    n=$((n + 1))
+    names="$names $(basename "$d")"
+  done
+  if [ "$n" -eq 0 ]; then
+    return 0
+  elif [ "$n" -gt 1 ]; then
+    die "UDCが複数検出されました（$names）。PI_KVM_UDCで明示してください"
+  fi
+  printf '%s' "${names# }"
+}
+
+UDC=$(resolve_udc)
+if [ -n "$UDC" ]; then
+  GADGET_PATH="$CONFIGFS_ROOT/udc/$UDC/gadgets/$GADGET_NAME"
+  KBD_FUNC="$GADGET_PATH/functions/hid.kbd"
+  MOUSE_FUNC="$GADGET_PATH/functions/hid.mouse"
+fi
+
+# UDCが存在するか（dwc2 overlayが無効ならUDCは作られない）
 udc_present() {
-  [ -d "$CONFIGFS_ROOT/udc/$UDC" ]
+  [ -n "$UDC" ] && [ -d "$CONFIGFS_ROOT/udc/$UDC" ]
 }
 
 # このスクリプトのゴジェットがUDCにバインド済みか
@@ -45,8 +76,9 @@ is_bound() {
 
 # start: configfsでゴジェットを構成し、UDCへバインドする（冪等）
 do_start() {
-  udc_present ||
-    die "UDC $UDC が見つかりません。dwc2 overlay等の確認が必要です（docs/pi-setup.md 参照）"
+  if ! udc_present; then
+    die "${UDC:+UDC $UDC が}見付かりません。/sys/class/udc/ とdwc2 overlay等の確認が必要です（docs/pi-setup.md 参照）"
+  fi
 
   # 他名義のHIDゴジェットが残っていないか確認（壊れた構成を自動では直さない）
   for d in "$CONFIGFS_ROOT/udc/$UDC/gadgets"/*; do
@@ -128,9 +160,11 @@ do_status() {
   if udc_present && is_bound; then
     printf 'pi_kvm ゴジェット: バインド済み (%s)\n' "$CONFIGFS_ROOT/udc/$UDC/current_gadget"
   elif udc_present; then
-    printf 'pi_kvm ゴジェット: 未バインド\n'
+    printf 'pi_kvm ゴジェット: 未バインド（UDC: %s）\n' "$UDC"
+  elif [ -n "$UDC" ]; then
+    printf 'pi_kvm ゴジェット: UDC %s は存在しますがconfigfsに見つかりません\n' "$UDC"
   else
-    printf 'pi_kvm ゴジェット: UDC %s なし（dwc2 overlayの確認）\n' "$UDC"
+    printf 'pi_kvm ゴジェット: UDC なし（dwc2 overlayの確認。docs/pi-setup.md 参照）\n'
   fi
 }
 
