@@ -131,7 +131,7 @@ do_start() {
   fi
   printf '%s\n' "$PRODUCT_ID" >"$GADGET_PATH/idProduct"
   printf '%s\n' "$BDC_DEVICE" >"$GADGET_PATH/bcdDevice"
-  printf '%s\n' "$BDC_MAX_POWER" >"$GADGET_PATH/max_power"
+  declare_max_power
 
   # HID関数2つ。functions/以下にmkdirするのが関数生成のトリガ。
   # キーボードが先に作られるため /dev/hidg0=キーボード、/dev/hidg1=マウスになる。
@@ -166,6 +166,23 @@ do_start() {
     done
   fi
   log "HIDゴジェットを構成しました（キーボード8バイト・マウス6バイト、HID機能のみ）"
+}
+
+# MaxPower宣言（issue #23）。
+# 実機のconfigfsにはgadget直下に max_power 属性は無く、
+# $GADGET_PATH/max_power への書き込みはPermission deniedになる。
+# MaxPowerは config 側（configs/<config>/MaxPower、単位mA）の属性であり、
+# configs/c.1 を作成してその側に書く。属性が存在しない場合や書き込みに
+# 失敗しても、構成全体は中断せず警告のみで続行する。
+declare_max_power() {
+  config_dir="$GADGET_PATH/configs/c.1"
+  if ! mkdir -p "$config_dir" 2>/dev/null; then
+    log "configディレクトリ $config_dir を作れなかったためmax power宣言をスキップします"
+    return 0
+  fi
+  if ! printf '%s\n' "$BDC_MAX_POWER" >"$config_dir/MaxPower" 2>/dev/null; then
+    log "MaxPower（$config_dir/MaxPower）が存在しないか書けなかったため、max power宣言なしで続行します"
+  fi
 }
 
 # configfsのディレクトリ/属性を削除する（real rmは使わない＝テスト環境の

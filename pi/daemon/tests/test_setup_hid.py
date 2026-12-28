@@ -65,6 +65,34 @@ class SetupHidTests(unittest.TestCase):
         os.makedirs(os.path.join(configfs_root, "usb_gadget"), exist_ok=True)
         return configfs_root
 
+    def _make_real_device_configfs(self, root: str) -> str:
+        """実機で観測された状態（issue #23）を再現し、configfsルートを返す。
+
+        gadget pi_kvm が作られており、配下には bcdDevice などの属性ファイルと
+        configs/・functions/・UDC（空）があるが、gadget直下に max_power 属性は
+        存在しない（実機ではここへの書き込みがPermission deniedになる）。
+        """
+        configfs_root = os.path.join(root, "sys", "kernel", "config")
+        gadget = os.path.join(configfs_root, "usb_gadget", GADGET_NAME)
+        os.makedirs(gadget, exist_ok=True)
+        # 実機の ls 出力に含まれる属性（空ファイルで模す。max_power は含めない）
+        for name in (
+            "bcdDevice",
+            "bcdUSB",
+            "bDeviceClass",
+            "bDeviceProtocol",
+            "bDeviceSubClass",
+            "bMaxPacketSize0",
+            "idProduct",
+            "idVendor",
+            "max_speed",
+            "UDC",
+        ):
+            open(os.path.join(gadget, name), "w").close()
+        for sub in ("configs", "functions", "strings"):
+            os.makedirs(os.path.join(gadget, sub), exist_ok=True)
+        return configfs_root
+
     def _gadget_path(self, configfs_root: str) -> str:
         return os.path.join(configfs_root, "usb_gadget", GADGET_NAME)
 
@@ -169,6 +197,60 @@ class SetupHidTests(unittest.TestCase):
             self.assertFalse(os.path.exists(gadget_path))
             again = self._run("stop", udc_dirs=udc_dir, configfs_dirs=configfs_root)
             self.assertEqual(again.returncode, 0, again.stderr)
+
+    def test_real_device_state_without_max_power_attr_start_succeeds(self):
+        """issue #23の再現テスト: 実機相当のconfigfsツリー
+        （gadget直下にmax_power属性なし）でstartが成功し、UDCバインドまで
+        完了すること。旧実装は $GADGET_PATH/max_power を書いていたため
+        Permission denied で set -e により構成全体が中断していた。
+        MaxPowerは config 側（configs/<config>/MaxPower）に宣言する。"""
+        with tempfile.TemporaryDirectory() as root:
+            udc_dir = self._make_fake_udc(root)
+            configfs_root = self._make_real_device_configfs(root)
+            result = self._run("start", udc_dirs=udc_dir, configfs_dirs=configfs_root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # 旧実装のようなmax_power書き込みエラーが出ないこと
+            self.assertNotIn("Permission denied", result.stderr)
+            self.assertNotIn("cannot create", result.stderr)
+            gadget_path = self._gadget_path(configfs_root)
+            # バインド済み: <gadget>/UDC にUDC名が入っている
+            self.assertIn(
+                UDC_NAME, open(os.path.join(gadget_path, "UDC")).read()
+            )
+            # HID関数も構成されている（/dev/hidg0/hidg1が作られる前提）
+            self.assertTrue(
+                os.path.isdir(os.path.join(gadget_path, "functions", "hid.kbd"))
+            )
+            self.assertTrue(
+                os.path.isdir(os.path.join(gadget_path, "functions", "hid.mouse"))
+            )
+            # MaxPowerはgadget直下ではなくconfig側に宣言される（500mA）
+            max_power_file = os.path.join(
+                gadget_path, "configs", "c.1", "MaxPower"
+            )
+            self.assertTrue(os.path.isfile(max_power_file))
+            self.assertIn("500", open(max_power_file).read())
+
+    def test_start_succeeds_when_max_power_write_fails(self):
+        """MaxPower属性が存在しない／書けない環境（書き込みが失敗する）でも
+        構成全体が中断しないこと（警告のみで続行し、UDCバインドは成功する）。"""
+        with tempfile.TemporaryDirectory() as root:
+            udc_dir = self._make_fake_udc(root)
+            configfs_root = self._make_fake_configfs(root)
+            gadget_path = self._gadget_path(configfs_root)
+            # configディレクトリを作り、MaxPowerを書き込み不可能にする
+            # （ディレクトリを同名で作ると、rootでも書き込めない＝書込失敗を再現）
+            config_dir = os.path.join(gadget_path, "configs", "c.1")
+            os.makedirs(config_dir, exist_ok=True)
+            os.mkdir(os.path.join(config_dir, "MaxPower"))
+            result = self._run("start", udc_dirs=udc_dir, configfs_dirs=configfs_root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # max power宣言は失敗している旨の警告が出るが中断しない
+            self.assertIn("MaxPower", result.stdout)
+            # バインドは成功している
+            self.assertIn(
+                UDC_NAME, open(os.path.join(gadget_path, "UDC")).read()
+            )
 
     def test_no_udc_start_fails_with_overlay_hint(self):
         """UDCが1つも無い場合はdwc2 overlayの確認を促すメッセージで失敗する。"""
