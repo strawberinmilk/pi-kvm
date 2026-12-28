@@ -26,6 +26,7 @@ GADGET_NAME=pi_kvm
 # 実在メーカーのIDは使わない。
 VENDOR_ID=0x0525
 PRODUCT_ID=0x4750
+BDC_DEVICE=0x0200 # device release（bcdDevice）。実機では数値（16進）で書く
 BDC_MAX_POWER=500 # mA
 
 log() { printf '%s: %s\n' setup_hid "$*"; }
@@ -58,12 +59,19 @@ resolve_udc() {
   printf '%s' "${names# }"
 }
 
+# 実機（Linux kernel）のconfigfsゴジェット構成は
+#   $CONFIGFS_ROOT/usb_gadget/<gadget名>/
+# であり、gadget名で直接作成する。バインドは
+#   <gadget>/UDC にUDC名を書く（解除は空文字）。
+# 旧実装の $CONFIGFS_ROOT/udc/<UDC>/... は実在しない構成で、
+# libcompositeロード済みでも always false になっていた（issue #21）。
+# UDC未検出でも変数は未設定のままにしない（set -u の未変数エラー防止）。
+GADGET_CONFIG_DIR="$CONFIGFS_ROOT/usb_gadget"
+GADGET_PATH="$GADGET_CONFIG_DIR/$GADGET_NAME"
+KBD_FUNC="$GADGET_PATH/functions/hid.kbd"
+MOUSE_FUNC="$GADGET_PATH/functions/hid.mouse"
+
 UDC=$(resolve_udc)
-if [ -n "$UDC" ]; then
-  GADGET_PATH="$CONFIGFS_ROOT/udc/$UDC/gadgets/$GADGET_NAME"
-  KBD_FUNC="$GADGET_PATH/functions/hid.kbd"
-  MOUSE_FUNC="$GADGET_PATH/functions/hid.mouse"
-fi
 
 # /sys/class/udc/ にUDCのエントリがあるか（dwc2 overlayが無効なら作られない）
 # ※ configfs（libcomposite）のロード状態には依存しない（issue #19）。
@@ -71,67 +79,58 @@ udc_class_present() {
   [ -n "$UDC" ] && [ -d "$UDC_DIR/$UDC" ]
 }
 
-# configfs側でゴジェット構成・バインドに使える状態か。
-# libcompositeが未ロードだと /sys/kernel/config/usb_gadget が作られないため、
-# 「UDCはあるがconfigfsが使える」状態を区別できるようにする（issue #19）。
+# configfs（libcomposite）側のゴジェット用ディレクトリが使える状態か（issue #21）。
+# libcompositeがロード済みなら usb_gadget/ が存在する。テスト環境（modprobe不可）
+# ではディレクトリ有無のみで判定する。
 usable_configfs() {
-  [ -d "$CONFIGFS_ROOT/udc/$UDC" ]
+  [ -d "$GADGET_CONFIG_DIR" ]
 }
 
-# libcomposite をロードしてconfigfsのゴジェット用ディレクトリを作る（issue #19）。
+# libcomposite をロードしてconfigfsのゴジェット用ディレクトリを使う状態にする（issue #21）。
 # 実機では起動直後 libcomposite が未ロードのことがあり、
-# /sys/kernel/config/usb_gadget が無いためゴジェット構成に失敗していた。
+# modprobe libcomposite が /sys/kernel/config/usb_gadget を作れるようにする。
 # modprobeが無い環境（テスト等）ではスキップし、以降の判定に任せる。
 ensure_libcomposite() {
-  # configfsが使えるなら何もしない（冪等）
-  usable_configfs && return 0
-  # configfs自体がマウントされていない場合も試行対象
-  [ -d "$CONFIGFS_ROOT" ] || mkdir -p "$CONFIGFS_ROOT" 2>/dev/null || true
+  # すでにゴジェット用ディレクトリがあれば何もしない（冪等）
+  [ -d "$GADGET_CONFIG_DIR" ] && return 0
   if command -v modprobe >/dev/null 2>&1; then
     modprobe libcomposite 2>/dev/null || true
   fi
+  # modprobe後、usb_gadget/ ができたか確認（実機での反映待ち）
+  # できなければ usable_configfs 側の判定が失敗する。
 }
 
-# このスクリプトのゴジェットがUDCにバインド済みか
+# このスクリプトのゴジェットがUDCにバインド済みか。
+# バインド状態は <gadget>/UDC の内容（実機では読み取り専用）で判定する。
 is_bound() {
-  cur=$(readlink -f "$CONFIGFS_ROOT/udc/$UDC/current_gadget" 2>/dev/null) || cur=""
-  # readlinkの出力とGADGET_PATHが一致するかは realpath 経由で比べる
-  # （symlinkの文字列一致だと経路表記の違いで誤判定し得る）
-  [ -n "$cur" ] && [ "$cur" = "$(realpath "$GADGET_PATH")" ]
+  [ -f "$GADGET_PATH/UDC" ] || return 1
+  bound=$(cat "$GADGET_PATH/UDC" 2>/dev/null) || bound=""
+  [ -n "$bound" ] && [ "$bound" = "$UDC" ]
 }
 
 # start: configfsでゴジェットを構成し、UDCへバインドする（冪等）
 do_start() {
   if ! udc_class_present; then
     if [ -z "$UDC" ]; then
-      die "UDC が見つかりません。/sys/class/udc/ とdwc2 overlay等の確認が必要です（docs/pi-setup.md 参照）"
+      die "UDC が見つかりません（$UDC_DIR にエントリがありません）。dwc2 overlay等の確認が必要です（docs/pi-setup.md 参照）"
     fi
-    die "UDC $UDC があるのにconfigfsに見つかりません（libcompositeのロード失敗の可能性）。modprobe libcomposite を実行し、configfs（/sys/kernel/config）がマウント済みか確認してください"
+    die "UDC $UDC へのエントリ $UDC_DIR/$UDC が存在しません。dwc2 の状態を確認してください"
   fi
-  # UDCはあるがlibcomposite未ロードで構成できない状態を先に解消する（issue #19）
+  # UDCはあるがlibcomposite未ロードで構成できない状態を先に解消する（issue #19/#21）
   ensure_libcomposite
   if ! usable_configfs; then
-    die "UDC $UDC があるのにconfigfsでゴジェットを構成できません（libcomposite 未ロードの可能性）。modprobe libcomposite と configfs のマウント（/sys/kernel/config）を確認してください"
-  fi
-
-  # 他名義のHIDゴジェットが残っていないか確認（壊れた構成を自動では直さない）
-  for d in "$CONFIGFS_ROOT/udc/$UDC/gadgets"/*; do
-    [ -d "$d" ] || continue
-    [ "$d" = "$GADGET_PATH" ] && continue
-    die "別の名義（$(basename "$d")）でゴジェットが残っています。手動で整理してください"
-  done
-
-  # 他ゴジェットがバインド中なら拒否（上書きしない）
-  cur=$(cat "$CONFIGFS_ROOT/udc/$UDC/current_gadget" 2>/dev/null) || cur=""
-  if [ -n "$cur" ] && [ "$cur" != "$GADGET_PATH" ]; then
-    die "UDCには別のゴジェット（$cur）がバインドされています"
+    die "libcomposite が使えません（$GADGET_CONFIG_DIR が存在しません。UDC: ${UDC:-なし}）。modprobe libcomposite を root で実行し、configfs（$CONFIGFS_ROOT）がマウント済みか確認してください"
   fi
 
   # 既存のpi_kvmゴジェットはそのまま再利用（冪等）
-  mkdir -p "$GADGET_PATH"
-  printf '%s\n' "$VENDOR_ID" >"$GADGET_PATH/idVendor"
+  # 実機では mkdir -p の success/fail だけでは作れたか分からないため、
+  # 以降の属性書き込みで確認する。
+  mkdir -p "$GADGET_PATH" 2>/dev/null || true
+  if ! printf '%s\n' "$VENDOR_ID" >"$GADGET_PATH/idVendor" 2>/dev/null; then
+    die "configfs ゴジェット用ディレクトリ $GADGET_CONFIG_DIR を使えません（libcomposite のロード失敗、または $CONFIGFS_ROOT が読み取り専用／未マウント）。'modprobe libcomposite' と configfs のマウントを確認してください"
+  fi
   printf '%s\n' "$PRODUCT_ID" >"$GADGET_PATH/idProduct"
-  printf '%s\n' "bus-powered" >"$GADGET_PATH/bcdDevice"
+  printf '%s\n' "$BDC_DEVICE" >"$GADGET_PATH/bcdDevice"
   printf '%s\n' "$BDC_MAX_POWER" >"$GADGET_PATH/max_power"
 
   # HID関数2つ。functions/以下にmkdirするのが関数生成のトリガ。
@@ -151,17 +150,17 @@ do_start() {
   write_kbd_report_desc
   write_mouse_report_desc
 
-  # UDCへバインド（バインドでホストに列挙される）
-  # 実機（Pi Zero 2 W）ではsymlink作成直後にcurrent_gadgetの読み取りが
-  # 一瞬失敗することがあり、最大3回までリトライする（issue #19）。
+  # UDCへバインド（バインドでホストに列挙される）。
+  # <gadget>/UDC にUDC名を書く。実機（Pi Zero 2 W）では書き込み直後に
+  # 読み取りが反映されないことがあり、最大3回までリトライする（issue #21）。
   if ! is_bound; then
     n=0
     while true; do
-      ln -sfn "$GADGET_PATH" "$CONFIGFS_ROOT/udc/$UDC/current_gadget" 2>/dev/null
+      printf '%s\n' "$UDC" >"$GADGET_PATH/UDC" 2>/dev/null || true
       is_bound && break
       n=$((n + 1))
       if [ "$n" -ge 3 ]; then
-        die "UDCへのバインドに失敗しました（configfsを確認してください）"
+        die "UDC $UDC へのバインドに失敗しました（$GADGET_PATH/UDC を確認してください。バインド済みか、libcomposite の状態を確認）"
       fi
       sleep 1
     done
@@ -169,45 +168,69 @@ do_start() {
   log "HIDゴジェットを構成しました（キーボード8バイト・マウス6バイト、HID機能のみ）"
 }
 
+# configfsのディレクトリ/属性を削除する（real rmは使わない＝テスト環境の
+# 偽configfsでも完結するよう find/sort で自前削除する）
+remove_tree() {
+  path=$1
+  [ -e "$path" ] || return 0
+  # 深い順に削除（ファイル→ディレクトリ）
+  find "$path" -depth -print | while IFS= read -r entry; do
+    if [ -d "$entry" ]; then
+      rmdir "$entry" 2>/dev/null || rm -rf "$entry"
+    else
+      rm -f "$entry"
+    fi
+  done
+}
+
 # stop: バインド解除と構成の削除（未構成でも成功＝冪等）
 do_stop() {
-  if ! usable_configfs; then
+  if [ ! -d "$GADGET_PATH" ]; then
     log "configfsのゴジェット構成がありません（未構成扱いで成功）"
     return 0
   fi
 
-  # バインド解除
-  cur=$(cat "$CONFIGFS_ROOT/udc/$UDC/current_gadget" 2>/dev/null) || cur=""
-  if [ "$cur" = "$GADGET_PATH" ]; then
-    rm -f "$CONFIGFS_ROOT/udc/$UDC/current_gadget"
+  # バインド解除: <gadget>/UDC に空文字を書く（実機の正規手順）
+  if [ -f "$GADGET_PATH/UDC" ]; then
+    printf '' >"$GADGET_PATH/UDC" 2>/dev/null || true
   fi
 
-  # 構成の削除（ Functions → gadget の順に空ける。存在しなければスキップ）
+  # 構成の削除（Functions → gadget の順）。実機configfsの属性ファイルは
+  # 削除コマンドが存在しないため rm を使わず自前の remove_tree で消す。
   for f in hid.kbd hid.mouse; do
     [ -d "$GADGET_PATH/functions/$f" ] || continue
-    # 記述子など属性は削除時に自動で消える。空ディレクトリとして削除する。
-    rmdir "$GADGET_PATH/functions/$f" 2>/dev/null ||
+    remove_tree "$GADGET_PATH/functions/$f" ||
       log "関数 $f の削除に失敗（使用中の可能性）。UDCバインドとhidgOFを閉じてから再実行してください"
   done
-  if [ -d "$GADGET_PATH" ]; then
-    rmdir "$GADGET_PATH" 2>/dev/null ||
-      log "ゴジェット $GADGET_NAME の削除に失敗（使用中の可能性）"
-  fi
+  remove_tree "$GADGET_PATH" ||
+    log "ゴジェット $GADGET_NAME の削除に失敗（使用中の可能性）"
   log "HIDゴジェットを解除しました（未構成でも成功）"
   return 0
 }
 
 # status: バインド状況の表示
+# どのパスを確認したかを常に含める（issue #21: 失敗箇所の特定しやすさ）
 do_status() {
-  if usable_configfs && is_bound; then
-    printf 'pi_kvm ゴジェット: バインド済み (%s)\n' "$CONFIGFS_ROOT/udc/$UDC/current_gadget"
-  elif usable_configfs; then
-    printf 'pi_kvm ゴジェット: 未バインド（UDC: %s）\n' "$UDC"
-  elif [ -n "$UDC" ]; then
-    # UDCはあるがconfigfsに見えない＝libcomposite 未ロードが原因の可能性（issue #19）
-    printf 'pi_kvm ゴジェット: UDC %s は存在しますが、configfsが利用できません（libcomposite 未ロード？）\n' "$UDC"
+  # UDCの検出状況も明示する（確認したパス）
+  if [ -n "$UDC" ]; then
+    printf 'UDC: %s（%s）\n' "$UDC" "$UDC_DIR/$UDC"
   else
-    printf 'pi_kvm ゴジェット: UDC なし（dwc2 overlayの確認。docs/pi-setup.md 参照）\n'
+    printf 'UDC: なし（%s にエントリがありません）\n' "$UDC_DIR"
+  fi
+  if [ -d "$GADGET_PATH" ]; then
+    if is_bound; then
+      printf 'pi_kvm ゴジェット: バインド済み（UDC: %s, %s/UDC）\n' "$UDC" "$GADGET_PATH"
+    else
+      printf 'pi_kvm ゴジェット: 未バインド（%s/UDC を確認）\n' "$GADGET_PATH"
+    fi
+  elif [ -d "$GADGET_CONFIG_DIR" ]; then
+    # configfsは使えるが pi_kvm ゴジェット未構成
+    printf 'pi_kvm ゴジェット: 未構成（%s に %s はありません）\n' "$GADGET_CONFIG_DIR" "$GADGET_NAME"
+  elif [ -n "$UDC" ]; then
+    # UDCはあるがconfigfs（libcomposite）が利用できない状態（issue #21）
+    printf 'pi_kvm ゴジェット: UDC %s は存在しますが、configfsが利用できません（libcomposite 未ロード？ %s を確認）\n' "$UDC" "$GADGET_CONFIG_DIR"
+  else
+    printf 'pi_kvm ゴジェット: 構成できません（%s にエントリがありません。dwc2 overlayの確認。docs/pi-setup.md 参照）\n' "$UDC_DIR"
   fi
 }
 

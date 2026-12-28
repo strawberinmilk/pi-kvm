@@ -21,6 +21,35 @@ from pi_kvm import server as server_mod
 AUTH_TIMEOUT = 0.5
 
 
+class _FrameReader:
+    """ソケットからフレームを1つずつ取り出す読み取り側ヘルパー。
+
+    TCPはフレーム境界を保持しないため、サーバが続けて送ったHELLO_OKとSTATUSが
+    同じrecvに収まる（結合される）ことがある。呼び出しごとに新しいバッファでは
+    続きのフレームを取りこぼしてしまうので、デコーダと未消費のフレームを
+    ソケットごとに保持する。
+    """
+
+    def __init__(self, sock: socket.socket) -> None:
+        self._sock = sock
+        self._decoder = protocol.StreamDecoder()
+        self._pending: list[protocol.Frame] = []
+
+    def read(self) -> protocol.Frame:
+        """次の完全なフレームを返す。切断時はAssertionError。"""
+        while True:
+            if self._pending:
+                return self._pending.pop(0)
+            chunk = self._sock.recv(65536)
+            if not chunk:
+                raise AssertionError("期待するフレーム前に接続が閉じました")
+            frames = self._decoder.feed(chunk)
+            if not frames:
+                continue
+            self._pending = frames[1:]
+            return frames[0]
+
+
 class _ServerTestBase(unittest.TestCase):
     """偽hidgファイル付きのサーバ起動・クライアント接続を司る基底クラス。"""
 
@@ -41,6 +70,7 @@ class _ServerTestBase(unittest.TestCase):
             allowed_ips=allowed_ips,
         )
         self._server = server_mod.KvmServer(self._config)
+        self._readers: dict[socket.socket, _FrameReader] = {}
         self._thread = threading.Thread(target=self._server.run, daemon=True)
         self._thread.start()
         self._wait_for(lambda: self._server.port is not None)
@@ -64,17 +94,17 @@ class _ServerTestBase(unittest.TestCase):
     def _connect(self) -> socket.socket:
         return socket.create_connection(("127.0.0.1", self._server.port), timeout=5.0)
 
-    def _recv_frame(self, sock: socket.socket, decoder: protocol.StreamDecoder) -> protocol.Frame:
-        """フレームが1つ届くまで読む。切断時は例外。"""
-        buf = b""
-        while True:
-            chunk = sock.recv(65536)
-            if not chunk:
-                raise AssertionError("期待するフレーム前に接続が閉じました")
-            buf += chunk
-            frames = decoder.feed(buf)
-            if frames:
-                return frames[0]
+    def _recv_frame(self, sock: socket.socket) -> protocol.Frame:
+        """フレームが1つ届くまで読む。切断時は例外。
+
+        ソケットごとに読み取り状態を共有し、1回のrecvに詰め込まれた後続
+        フレームを捨てない（次の_recv_frame呼び出しで取り出す）。
+        """
+        reader = self._readers.get(sock)
+        if reader is None:
+            reader = _FrameReader(sock)
+            self._readers[sock] = reader
+        return reader.read()
 
     def _recv_all(self, sock: socket.socket) -> list[protocol.Frame]:
         """切断されるまで読み、デコードできたフレームを全部返す。"""
@@ -99,8 +129,7 @@ class _ServerTestBase(unittest.TestCase):
     def _authenticate(self, sock: socket.socket, token: str = "secret-token") -> list[protocol.Frame]:
         """HELLOを送り、HELLO_OK（＋STATUS）まで受け取る。"""
         sock.sendall(protocol.encode_hello_frame(token))
-        decoder = protocol.StreamDecoder()
-        ok = self._recv_frame(sock, decoder)
+        ok = self._recv_frame(sock)
         self.assertEqual(ok.type, protocol.MessageType.HELLO_OK)
         return [ok]
 
@@ -136,8 +165,7 @@ class AuthTests(_ServerTestBase):
         sock = self._connect()
         self.assertEqual(self._authenticate(sock), [protocol.Frame(
             type=protocol.MessageType.HELLO_OK, payload=b"")])
-        decoder = protocol.StreamDecoder()
-        status = self._recv_frame(sock, decoder)
+        status = self._recv_frame(sock)
         self.assertEqual(status.type, protocol.MessageType.STATUS)
         self.assertEqual(status.payload, b"configured")
         sock.close()
@@ -145,7 +173,7 @@ class AuthTests(_ServerTestBase):
     def test_wrong_token_gets_error(self):
         sock = self._connect()
         sock.sendall(protocol.encode_hello_frame("wrong-token"))
-        frame = self._recv_frame(sock, protocol.StreamDecoder())
+        frame = self._recv_frame(sock)
         self.assertEqual(frame.type, protocol.MessageType.ERROR)
         self.assertIn("認証", frame.payload.decode("utf-8"))
         sock.close()
@@ -191,7 +219,7 @@ class InputFrameTests(_ServerTestBase):
         sock = self._connect()
         self._authenticate(sock)
         sock.sendall(protocol.encode_ping_frame())
-        frame = self._recv_frame(sock, protocol.StreamDecoder())
+        frame = self._recv_frame(sock)
         self.assertEqual(frame.type, protocol.MessageType.PONG)
         sock.close()
 
@@ -246,7 +274,7 @@ class FailsafeTests(_ServerTestBase):
         self._assert_release_all()
         # 接続はまだ生きている。
         sock.sendall(protocol.encode_ping_frame())
-        frame = self._recv_frame(sock, protocol.StreamDecoder())
+        frame = self._recv_frame(sock)
         self.assertEqual(frame.type, protocol.MessageType.PONG)
         sock.close()
 
