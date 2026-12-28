@@ -201,6 +201,24 @@ export class ConnectionManager {
     }
   }
 
+  /**
+   * HID系フレーム（KBD/MOUSE）をPiへ送信する。issue #7。
+   * 接続済みのときだけ書き込み、それ以外はfalseを返す。
+   * 書き込み失敗は lastError に記録し、falseを返す（再接続ロジックはtriggerしない）。
+   */
+  sendHid(data: Uint8Array): boolean {
+    if (this.state !== "connected" || this.conn === null) {
+      return false;
+    }
+    try {
+      this.conn.write(data);
+      return true;
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : String(err);
+      return false;
+    }
+  }
+
   private handleFrame(frame: { type: MessageType; payload: Uint8Array }): void {
     switch (frame.type) {
       case MessageType.HELLO_OK:

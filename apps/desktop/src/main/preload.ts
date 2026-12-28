@@ -38,6 +38,40 @@ const api = {
       ipcRenderer.removeListener("connection-status", handler);
     };
   },
+  // 入力掴みAPI（issue #7）
+  inputGrab(grabbed: boolean): Promise<boolean> {
+    return ipcRenderer.invoke("input:grab", grabbed) as Promise<boolean>;
+  },
+  inputKey(code: string, down: boolean): Promise<boolean> {
+    return ipcRenderer.invoke("input:key", code, down) as Promise<boolean>;
+  },
+  inputMouseMove(message: {
+    containerWidth: number;
+    containerHeight: number;
+    sourceWidth: number;
+    sourceHeight: number;
+    clientX: number;
+    clientY: number;
+  }): Promise<boolean> {
+    return ipcRenderer.invoke("input:mouse-move", message) as Promise<boolean>;
+  },
+  inputMouseButton(name: string, down: boolean): Promise<boolean> {
+    return ipcRenderer.invoke("input:mouse-button", name, down) as Promise<boolean>;
+  },
+  inputMouseWheel(dy: number): Promise<boolean> {
+    return ipcRenderer.invoke("input:mouse-wheel", dy) as Promise<boolean>;
+  },
+  inputReleaseAll(): Promise<boolean> {
+    return ipcRenderer.invoke("input:release-all") as Promise<boolean>;
+  },
+  /** 掴み解除（フォーカス喪失・切断など）をrendererへ通知する購読。 */
+  onInputReleased(listener: (reason: string) => void): () => void {
+    const handler = (_event: unknown, reason: string) => listener(reason);
+    ipcRenderer.on("input-released", handler);
+    return () => {
+      ipcRenderer.removeListener("input-released", handler);
+    };
+  },
 };
 
 contextBridge.exposeInMainWorld("piKvm", api);

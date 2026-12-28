@@ -15,8 +15,15 @@
     .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
     .error { color: #f66; }
     /* 映像はアスペクト比を保ってレターボックス表示する */
-    .video-box { width: 100%; max-width: 640px; background: #000; }
+    /* 絶対座標のローカルカーソルの基準にするため position: relative */
+    .video-box { width: 100%; max-width: 640px; background: #000; position: relative; }
     .video-letterbox { display: block; width: 100%; max-height: 360px; object-fit: contain; }
+    /* 掴み中は枠表示で状態を明示し、ネイティブカーソルは隠す */
+    .video-box.grabbed { outline: 3px solid #e0552f; outline-offset: -3px; cursor: none; }
+    /* 遅延感を減らすためのローカル側カーソル（イベントは素通し） */
+    .grab-cursor { display: none; position: absolute; width: 12px; height: 12px; border-radius: 50%; background: #e0552f; border: 1px solid #fff; transform: translate(-50%, -50%); pointer-events: none; }
+    .video-box.grabbed .grab-cursor { display: block; }
+    .note { color: #999; font-size: 0.85rem; margin: 4px 0 0; }
     ul.hosts { list-style: none; padding: 0; margin: 0; display: flex; gap: 8px; flex-wrap: wrap; }
     ul.hosts li { border: 1px solid #555; border-radius: 4px; padding: 6px 10px; cursor: pointer; }
     ul.hosts li.selected { border-color: #2a6; }
