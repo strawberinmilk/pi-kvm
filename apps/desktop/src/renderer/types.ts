@@ -33,6 +33,21 @@ export interface PiKvmApi {
   discoverHosts(): Promise<DiscoveredHost[]>;
   getStatus(): Promise<ConnectionStatus>;
   onStatus(listener: (status: ConnectionStatus) => void): () => void;
+  // 入力掴みAPI（issue #7）
+  inputGrab(grabbed: boolean): Promise<boolean>;
+  inputKey(code: string, down: boolean): Promise<boolean>;
+  inputMouseMove(message: {
+    containerWidth: number;
+    containerHeight: number;
+    sourceWidth: number;
+    sourceHeight: number;
+    clientX: number;
+    clientY: number;
+  }): Promise<boolean>;
+  inputMouseButton(name: string, down: boolean): Promise<boolean>;
+  inputMouseWheel(dy: number): Promise<boolean>;
+  inputReleaseAll(): Promise<boolean>;
+  onInputReleased(listener: (reason: string) => void): () => void;
 }
 
 declare global {

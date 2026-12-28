@@ -13,6 +13,13 @@ import * as fs from "fs";
 import * as path from "path";
 import { ConnectionManager, type ConnectionStatus } from "./connection";
 import { discoverHosts, type DiscoveredHost } from "./mdns";
+import {
+  KeyboardTracker,
+  MouseThrottler,
+  computeVideoRect,
+  clientToHid,
+  makeMouseFrame,
+} from "./input";
 
 const DEFAULT_PORT = 8765;
 const SETTINGS_FILE = "settings.json";
@@ -64,10 +71,52 @@ function decryptToken(tokenEncrypted: string | null): string {
 let manager: ConnectionManager | null = null;
 let mainWindow: BrowserWindow | null = null;
 
+// 入力掴み状態（issue #7）。掴んでいる間はキーボード・マウス入力をターゲットPiへ流す。
+let keyboard: KeyboardTracker | null = null;
+let mouseThrottler: MouseThrottler | null = null;
+let inputGrabbed = false;
+
 function pushStatus(status: ConnectionStatus): void {
   if (mainWindow !== null && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send("connection-status", status);
   }
+}
+
+/**
+ * 全キー／全ボタンを離す（フォーカス喪失・掴み解除・切断時）。
+ * rendererには理由を通知してUI側の状態（枠表示など）も解除させる。
+ */
+function releaseAllInput(reason: string): void {
+  if (!inputGrabbed) return;
+  // 座標保持のまま最終reportを送ってからタイマーを破棄する（位置の紛失防止）。
+  mouseThrottler?.flushNow();
+  keyboard?.releaseAll();
+  keyboard = null;
+  mouseThrottler = null;
+  inputGrabbed = false;
+  if (mainWindow !== null && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("input-released", reason);
+  }
+}
+
+/** 映像内クライアント座標（px）→ HID絶対座標0..32767のreportを送る。 */
+function sendMouseMove(message: {
+  containerWidth: number;
+  containerHeight: number;
+  sourceWidth: number;
+  sourceHeight: number;
+  clientX: number;
+  clientY: number;
+}): void {
+  if (mouseThrottler === null) return;
+  const rect = computeVideoRect(
+    message.containerWidth,
+    message.containerHeight,
+    message.sourceWidth,
+    message.sourceHeight,
+  );
+  const pos = clientToHid(rect, message.clientX, message.clientY);
+  mouseThrottler.move(pos.x, pos.y);
 }
 
 function startManager(settings: Settings): void {
@@ -86,7 +135,13 @@ function startManager(settings: Settings): void {
     token,
     heartbeatIntervalMs: 5000,
   });
-  manager.onStateChange = pushStatus;
+  manager.onStateChange = (status) => {
+    // 切断系状態では全キー／全ボタンを離す
+    if (status.state !== "connected") {
+      releaseAllInput("disconnected");
+    }
+    pushStatus(status);
+  };
   manager.start();
   pushStatus(manager.status());
 }
@@ -105,8 +160,13 @@ function createWindow(): void {
   mainWindow = win;
   win.loadFile(path.join(__dirname, "../renderer.html"));
 
+  // ウィンドウのフォーカス喪失では全キー／全ボタンを離す
+  // （離脱キーが届かなくなった側に取り残し続けないようにする）
+  win.on("blur", () => releaseAllInput("blur"));
+
   win.on("closed", () => {
     mainWindow = null;
+    releaseAllInput("closed");
     if (manager !== null) {
       manager.stop();
       manager = null;
@@ -155,6 +215,80 @@ app.whenReady().then(() => {
   // mDNS発見IPC
   ipcMain.handle("mdns-discover", async (): Promise<DiscoveredHost[]> => {
     return discoverHosts();
+  });
+
+  // 入力掴みのIPC（issue #7）
+  ipcMain.handle("input:grab", (_event, grabbed: boolean): boolean => {
+    if (grabbed) {
+      if (inputGrabbed || manager === null || manager.status().state !== "connected") {
+        // 掴めるのは接続中のときだけ
+        return false;
+      }
+      // HID reportはmanager経由でPiへ中継する。送信中は離す操作を無視する。
+      keyboard = new KeyboardTracker((report) => {
+        if (manager !== null) manager.sendHid(report);
+      });
+      mouseThrottler = new MouseThrottler((buttons, x, y, wheel) => {
+        if (manager !== null) manager.sendHid(makeMouseFrame(buttons, x, y, wheel));
+      });
+      inputGrabbed = true;
+      return true;
+    }
+    releaseAllInput("ungrab");
+    return true;
+  });
+
+  ipcMain.handle("input:key", (_event, code: string, down: boolean): boolean => {
+    if (!inputGrabbed || keyboard === null) return false;
+    if (down) keyboard.press(code);
+    else keyboard.release(code);
+    return true;
+  });
+
+  ipcMain.handle(
+    "input:mouse-move",
+    (_event, message: {
+      containerWidth: number;
+      containerHeight: number;
+      sourceWidth: number;
+      sourceHeight: number;
+      clientX: number;
+      clientY: number;
+    }): boolean => {
+      if (!inputGrabbed || mouseThrottler === null) return false;
+      sendMouseMove(message);
+      return true;
+    },
+  );
+
+  // マウスボタン。nameは"left"|"right"|"middle"|"back"|"forward"|"all"
+  ipcMain.handle("input:mouse-button", (_event, name: string, down: boolean): boolean => {
+    if (!inputGrabbed || mouseThrottler === null) return false;
+    const bits: Record<string, number> = {
+      left: 0x01,
+      right: 0x02,
+      middle: 0x04,
+      back: 0x08,
+      forward: 0x10,
+    };
+    const bit = name === "all" ? 0xff : (bits[name] ?? 0);
+    if (bit === 0) return false;
+    let buttons = mouseThrottler.currentButtons;
+    if (down) buttons |= bit;
+    else buttons &= ~bit;
+    mouseThrottler.setButtons(buttons);
+    return true;
+  });
+
+  ipcMain.handle("input:mouse-wheel", (_event, dy: number): boolean => {
+    if (!inputGrabbed || mouseThrottler === null) return false;
+    mouseThrottler.wheel(dy);
+    return true;
+  });
+
+  ipcMain.handle("input:release-all", (): boolean => {
+    releaseAllInput("manual");
+    return true;
   });
 
   // 接続状態の参照IPC

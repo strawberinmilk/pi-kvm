@@ -1,8 +1,10 @@
 /**
- * レンダラー（React）。issue #6。
+ * レンダラー（React）。issue #6、issue #7（入力掴み）。
  *
  * - カメラデバイス一覧からキャプチャデバイスを選びgetUserMediaで表示する
  *   （選択はlocalStorageへ保存し、次回復元する。映像はアスペクト比を保ってレターボックス表示）
+ * - 映像クリックで入力を掴み、Ctrl+Alt+Shift+Escで解除する。掴んでいる間は
+ *   キーボード・マウス入力をターゲットPiへ流し、枠表示とローカルカーソルで状態を明示する
  * - 設定画面: Piのホスト（手入力とmDNS発見）、トークン
  * - 接続状態とUDC状態の表示（mainプロセスが管理するTCP接続の結果）
  */
@@ -49,13 +51,22 @@ function ConnectionPanel({ status }: { status: ConnectionStatus }): React.JSX.El
   );
 }
 
-function CameraPanel(): React.JSX.Element {
+function CameraPanel({ connected }: { connected: boolean }): React.JSX.Element {
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedId, setSelectedId] = useState<string>("");
   const [stream, setStream] = useState<MediaStream | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [grabbed, setGrabbed] = useState(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const videoBoxRef = useRef<HTMLDivElement | null>(null);
+  const cursorRef = useRef<HTMLDivElement | null>(null);
   const activeStreamRef = useRef<MediaStream | null>(null);
+
+  // main側でフォーカス喪失・切断などにより掴みが解除されたらUI側も戻す
+  useEffect(() => {
+    const unsubscribe = window.piKvm.onInputReleased(() => setGrabbed(false));
+    return unsubscribe;
+  }, []);
 
   // デバイス一覧の更新
   useEffect(() => {
@@ -125,6 +136,136 @@ function CameraPanel(): React.JSX.Element {
     }
   }
 
+  /** 映像ボックス内のクライアント座標でマウス移動を送る（ローカルカーソルも即時描画）。 */
+  function sendPointer(clientX: number, clientY: number): void {
+    const video = videoRef.current;
+    const box = videoBoxRef.current;
+    if (video === null || box === null) return;
+    const rect = box.getBoundingClientRect();
+    const x = clientX - rect.left;
+    const y = clientY - rect.top;
+    void window.piKvm.inputMouseMove({
+      containerWidth: rect.width,
+      containerHeight: rect.height,
+      // 映像の実解像度が未取得の間は表示矩形をソースとする
+      sourceWidth: video.videoWidth > 0 ? video.videoWidth : rect.width,
+      sourceHeight: video.videoHeight > 0 ? video.videoHeight : rect.height,
+      clientX: x,
+      clientY: y,
+    });
+    const cursor = cursorRef.current;
+    if (cursor !== null) {
+      cursor.style.left = `${x}px`;
+      cursor.style.top = `${y}px`;
+    }
+  }
+
+  /** 特殊キー（Ctrl+Alt+Del、Winキー等）をpush→releaseで送る。 */
+  async function sendKeySequence(codes: string[]): Promise<void> {
+    for (const code of codes) {
+      await window.piKvm.inputKey(code, true);
+    }
+    for (const code of [...codes].reverse()) {
+      await window.piKvm.inputKey(code, false);
+    }
+  }
+
+  async function onToggleGrab(): Promise<void> {
+    const ok = await window.piKvm.inputGrab(!grabbed);
+    setGrabbed(ok && !grabbed);
+  }
+
+  async function onRelease(): Promise<void> {
+    await window.piKvm.inputReleaseAll();
+    setGrabbed(false);
+  }
+
+  // 掴んでいる間だけ、window全体からキーボード・マウス入力を吸い上げる
+  useEffect(() => {
+    if (!grabbed) return;
+
+    const BUTTON_NAMES: Record<number, string> = {
+      0: "left",
+      2: "right",
+      1: "middle",
+      3: "back",
+      4: "forward",
+    };
+
+    const onPointerMove = (event: PointerEvent): void => {
+      event.preventDefault();
+      sendPointer(event.clientX, event.clientY);
+    };
+    const onPointerDown = (event: PointerEvent): void => {
+      event.preventDefault();
+      const name = BUTTON_NAMES[event.button];
+      if (name !== undefined) void window.piKvm.inputMouseButton(name, true);
+      sendPointer(event.clientX, event.clientY);
+    };
+    const onPointerUp = (event: PointerEvent): void => {
+      event.preventDefault();
+      const name = BUTTON_NAMES[event.button];
+      if (name !== undefined) void window.piKvm.inputMouseButton(name, false);
+      sendPointer(event.clientX, event.clientY);
+    };
+    const onWheel = (event: WheelEvent): void => {
+      event.preventDefault();
+      // deltaYの符号だけ送る（間引かれても合算される。下スクロールは負）
+      void window.piKvm.inputMouseWheel(-Math.sign(event.deltaY));
+      sendPointer(event.clientX, event.clientY);
+    };
+    const onKeyDown = (event: KeyboardEvent): void => {
+      // 掴み解除はローカルで受ける（ターゲットへは流さない）
+      if (event.ctrlKey && event.altKey && event.shiftKey && event.code === "Escape") {
+        event.preventDefault();
+        void onRelease();
+        return;
+      }
+      event.preventDefault();
+      void window.piKvm.inputKey(event.code, true);
+    };
+    const onKeyUp = (event: KeyboardEvent): void => {
+      event.preventDefault();
+      void window.piKvm.inputKey(event.code, false);
+    };
+
+    document.addEventListener("pointermove", onPointerMove);
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("pointerup", onPointerUp);
+    document.addEventListener("wheel", onWheel);
+    document.addEventListener("keydown", onKeyDown, true);
+    document.addEventListener("keyup", onKeyUp, true);
+
+    // Keyboard Lock APIが使える環境では、掴んでいる間ブラウザのショートカットを無効化する試行
+    const nav = navigator as Navigator & {
+      keyboard?: { lock(codes: string[]): void; unlock(): void };
+    };
+    if (nav.keyboard !== undefined) {
+      try {
+        nav.keyboard.lock(["Code"]);
+      } catch {
+        // 使えない環境は無視する（Ctrl+Alt+Shift+EscはJS側で処理する）
+      }
+    }
+
+    return () => {
+      document.removeEventListener("pointermove", onPointerMove);
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("pointerup", onPointerUp);
+      document.removeEventListener("wheel", onWheel);
+      document.removeEventListener("keydown", onKeyDown, true);
+      document.removeEventListener("keyup", onKeyUp, true);
+      if (nav.keyboard !== undefined) {
+        try {
+          nav.keyboard.unlock();
+        } catch {
+          // noop
+        }
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [grabbed]);
+
   return (
     <section className="panel">
       <h2>カメラ映像</h2>
@@ -139,10 +280,28 @@ function CameraPanel(): React.JSX.Element {
           ))}
         </select>
       </label>
-      {/* アスペクト比を保ったレターボックス表示 */}
-      <div className="video-box">
+      {/* 映像クリックで入力を掴む。掴んでいる間は枠表示＋ローカルカーソルで状態を明示する */}
+      <div
+        className={grabbed ? "video-box grabbed" : "video-box"}
+        ref={videoBoxRef}
+        title={grabbed ? "掴み中（Ctrl+Alt+Shift+Escで解除）" : undefined}
+      >
         <video ref={videoRef} autoPlay playsInline muted className="video-letterbox" />
+        <div className="grab-cursor" ref={cursorRef} />
       </div>
+      <div className="row">
+        <button type="button" onClick={onToggleGrab} disabled={!connected}>
+          {grabbed ? "入力を解除" : connected ? "入力を掴む" : "接続中に利用可"}
+        </button>
+        <button type="button" onClick={() => void sendKeySequence(["ControlLeft", "AltLeft", "Delete"])} disabled={!grabbed}>
+          Ctrl+Alt+Del
+        </button>
+        <button type="button" onClick={() => void sendKeySequence(["MetaLeft"])} disabled={!grabbed}>
+          Winキー
+        </button>
+      </div>
+      {grabbed && <p className="note">掴み中: Ctrl+Alt+Shift+Escで解除／ターゲット側のIMEは英語配列（直接入力）に設定してください。</p>}
+      {!grabbed && !connected && <p className="note">入力を掴むにはPiへの接続が必要です。</p>}
       {error !== null && <p className="error">{error}</p>}
     </section>
   );
@@ -254,7 +413,7 @@ export function App(): React.JSX.Element {
     <main className="app">
       <h1>pi-kvm</h1>
       {status !== null && <ConnectionPanel status={status} />}
-      <CameraPanel />
+      <CameraPanel connected={status !== null && status.state === "connected"} />
       <SettingsPanel />
     </main>
   );
