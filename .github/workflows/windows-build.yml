@@ -54,7 +54,7 @@ jobs:
         shell: bash
         run: |
           test -f apps/desktop/dist/main/main.js
-          test -f apps/desktop/dist/preload.js
+          test -f apps/desktop/dist/main/preload.js
           test -f apps/desktop/dist/renderer.html
           test -f apps/desktop/dist/renderer.js
           test -f apps/desktop/electron.exe
