@@ -68,15 +68,12 @@ Raspberry Pi Zero 2W をUSB HID（キーボード＋絶対座標マウス）と�
    **`pi-kvm-windows-dist`** をダウンロードする
    - `main`へのpush・Pull Request・`workflow_dispatch`（手動実行）で生成される
    - コード署名は行っていないため、SmartScreen警告が出ることがある
-2. zipを任意のフォルダに展開する（`package.json` / `dist/` /
-   `node_modules/` に加え、Electronランタイム一式
+2. zipを任意のフォルダに展開する（Electronランタイム一式
    （`electron.exe`・`ffmpeg.dll` 等のDLL・`resources/`・`locales/`）が
-   zip直下にある）
-3. 展開したフォルダで起動する:
-
-   ```
-   electron.exe .
-   ```
+   zip直下にあり、アプリ本体は `resources/app/` に配置されている）
+3. `electron.exe` をダブルクリックするだけでアプリが起動する
+   （アプリ本体は `resources/app/` にあり、Electronが
+   `electron.exe` の隣から自動で見つける）
 
 ### ソースからビルドする
 
