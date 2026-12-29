@@ -51,6 +51,15 @@ jobs:
           # 丸ごと配置する。electron.exe は実行に必要なDLL・データファイルを
           # exeの隣に必ず必要とする（exeだけだとffmpeg.dllが無く起動しない — issue #31）
           cp -r node_modules/electron/dist/. apps/desktop/
+          # Electronは exeの隣 resources/app（または resources/app.asar）に
+          # package.json を見てアプリ本体を探す。zip直下にdistを置いていた
+          # ではElectronの初期画面（To run a local app...）になるため、
+          # 解凍後そのまま electron.exe をダブルクリックするだけで起動するよう
+          # resources/app にアプリ本体を配置する（issue #33）
+          mkdir -p apps/desktop/resources/app/node_modules/@pi-kvm
+          cp apps/desktop/package.json apps/desktop/resources/app/package.json
+          cp -r apps/desktop/dist apps/desktop/resources/app/dist
+          cp -r apps/desktop/node_modules/@pi-kvm/protocol apps/desktop/resources/app/node_modules/@pi-kvm/protocol
 
       - name: 実行ファイルと必要DLLの存在確認
         shell: bash
@@ -73,15 +82,26 @@ jobs:
           test -f apps/desktop/resources/default_app.asar
           test -d apps/desktop/locales
           test -f apps/desktop/locales/en-US.pak
+          # アプリ本体のエントリ: Electronが exe の隣 resources/app から
+          # 探す構成が揃っていること（issue #33: 初期画面になる問題の回帰防止）
+          test -f apps/desktop/resources/app/package.json
+          test -f apps/desktop/resources/app/dist/main/main.js
+          test -f apps/desktop/resources/app/dist/main/preload.js
+          test -f apps/desktop/resources/app/dist/renderer.html
+          test -f apps/desktop/resources/app/dist/renderer.js
+          test -f apps/desktop/resources/app/node_modules/@pi-kvm/protocol/dist/index.js
           echo "OK"
 
       - name: 配布用 zip を作成
         shell: pwsh
         run: |
-          # 展開後そのまま electron.exe . で起動できるよう、
-          # zip 直下に package.json / dist / electron.exe と Electronランタイム
-          # ファイル（ffmpeg.dll 等のDLL・resources/・locales/）・node_modules を置く
-          # （src/ と tsconfig は開発時のみのため除外）
+          # 展開後 electron.exe をダブルクリックするだけで起動できるよう、
+          # Electronランタイムファイル（electron.exe と ffmpeg.dll 等のDLL・
+          # resources/・locales/）を zip 直下に置き、アプリ本体は
+          # resources/app 配下（Electronが exe の隣から探す場所）に配置する
+          # （src/ と tsconfig は開発時のみのため除外。
+          # dist/・node_modules は zip 直下にも残し、`electron.exe .` での
+          # 起動も従来どおりサポートする）
           $items = Get-ChildItem apps/desktop |
             Where-Object { $_.Name -notin @('src', 'tsconfig.json', 'tsconfig.build.json') } |
             Select-Object -ExpandProperty FullName
@@ -91,17 +111,20 @@ jobs:
         shell: pwsh
         run: |
           # artifact に electron.exe だけでなく必要DLL・リソースが
-          # 含まれていることを確認する（issue #31 の回帰防止）
+          # 含まれていることを確認する（issue #31 の回帰防止）。
+          # さらにアプリ本体（resources/app 配下の package.json と
+          # エントリファイル）が含まれ、Electronが起動時に見つけられる
+          # 配置になっていることを確認する（issue #33 の回帰防止）
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path 'pi-kvm-windows-dist.zip'))
           try {
             $names = $zip.Entries.FullName
             $required = @(
-              'package.json',
-              'dist/main/main.js',
-              'dist/main/preload.js',
-              'dist/renderer.html',
-              'dist/renderer.js',
+              'resources/app/package.json',
+              'resources/app/dist/main/main.js',
+              'resources/app/dist/main/preload.js',
+              'resources/app/dist/renderer.html',
+              'resources/app/dist/renderer.js',
               'electron.exe',
               'ffmpeg.dll',
               'd3dcompiler_47.dll',
@@ -112,7 +135,7 @@ jobs:
               'snapshot_blob.bin',
               'v8_context_snapshot.bin',
               'resources/default_app.asar',
-              'node_modules/@pi-kvm/protocol/dist/index.js'
+              'resources/app/node_modules/@pi-kvm/protocol/dist/index.js'
             )
             $missing = @($required | Where-Object { $names -notcontains $_ })
             if ($missing.Count -gt 0) {
