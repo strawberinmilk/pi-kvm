@@ -46,27 +46,86 @@ jobs:
           mkdir -p apps/desktop/node_modules/@pi-kvm/protocol
           cp packages/protocol/package.json apps/desktop/node_modules/@pi-kvm/protocol/
           cp -r packages/protocol/dist apps/desktop/node_modules/@pi-kvm/protocol/dist
-          # Electron実行ファイル（win32 x64）を apps/desktop 配下に配置する
-          # （electron の postinstall は dist を作成しないため明示的に配置）
-          cp node_modules/electron/dist/electron.exe apps/desktop/electron.exe
+          # Electronの配布一式（electron.exe と、実行に必要な ffmpeg.dll 等の
+          # DLL・データファイル、resources/・locales/）を apps/desktop 配下に
+          # 丸ごと配置する。electron.exe は実行に必要なDLL・データファイルを
+          # exeの隣に必ず必要とする（exeだけだとffmpeg.dllが無く起動しない — issue #31）
+          cp -r node_modules/electron/dist/. apps/desktop/
 
-      - name: 実行ファイルの存在確認
+      - name: 実行ファイルと必要DLLの存在確認
         shell: bash
         run: |
           test -f apps/desktop/dist/main/main.js
           test -f apps/desktop/dist/main/preload.js
           test -f apps/desktop/dist/renderer.html
           test -f apps/desktop/dist/renderer.js
-          test -f apps/desktop/electron.exe
           test -f apps/desktop/node_modules/@pi-kvm/protocol/dist/index.js
+          # Electronランタイム: electron.exe だけでなく、exeの隣に必要な
+          # DLL・データファイルが揃っていること（欠けていると起動しない）
+          for f in electron.exe ffmpeg.dll d3dcompiler_47.dll libEGL.dll libGLESv2.dll \
+                   icudtl.dat resources.pak snapshot_blob.bin v8_context_snapshot.bin; do
+            if [ ! -f "apps/desktop/$f" ]; then
+              echo "MISSING: apps/desktop/$f"
+              exit 1
+            fi
+          done
+          test -d apps/desktop/resources
+          test -f apps/desktop/resources/default_app.asar
+          test -d apps/desktop/locales
+          test -f apps/desktop/locales/en-US.pak
           echo "OK"
 
       - name: 配布用 zip を作成
         shell: pwsh
         run: |
           # 展開後そのまま electron.exe . で起動できるよう、
-          # zip 直下に package.json / dist / electron.exe / node_modules を置く
-          Compress-Archive -Path apps/desktop/package.json, apps/desktop/dist, apps/desktop/electron.exe, apps/desktop/node_modules -DestinationPath pi-kvm-windows-dist.zip
+          # zip 直下に package.json / dist / electron.exe と Electronランタイム
+          # ファイル（ffmpeg.dll 等のDLL・resources/・locales/）・node_modules を置く
+          # （src/ と tsconfig は開発時のみのため除外）
+          $items = Get-ChildItem apps/desktop |
+            Where-Object { $_.Name -notin @('src', 'tsconfig.json', 'tsconfig.build.json') } |
+            Select-Object -ExpandProperty FullName
+          Compress-Archive -Path $items -DestinationPath pi-kvm-windows-dist.zip
+
+      - name: 配布用 zip の内容確認
+        shell: pwsh
+        run: |
+          # artifact に electron.exe だけでなく必要DLL・リソースが
+          # 含まれていることを確認する（issue #31 の回帰防止）
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path 'pi-kvm-windows-dist.zip'))
+          try {
+            $names = $zip.Entries.FullName
+            $required = @(
+              'package.json',
+              'dist/main/main.js',
+              'dist/main/preload.js',
+              'dist/renderer.html',
+              'dist/renderer.js',
+              'electron.exe',
+              'ffmpeg.dll',
+              'd3dcompiler_47.dll',
+              'libEGL.dll',
+              'libGLESv2.dll',
+              'icudtl.dat',
+              'resources.pak',
+              'snapshot_blob.bin',
+              'v8_context_snapshot.bin',
+              'resources/default_app.asar',
+              'node_modules/@pi-kvm/protocol/dist/index.js'
+            )
+            $missing = @($required | Where-Object { $names -notcontains $_ })
+            if ($missing.Count -gt 0) {
+              throw "zipに必要なファイルがありません: $($missing -join ', ')"
+            }
+            if (@($names -like 'locales/*.pak').Count -eq 0) {
+              throw 'zipに locales/*.pak がありません'
+            }
+          }
+          finally {
+            $zip.Dispose()
+          }
+          Write-Output 'zip内容確認 OK'
 
       - name: artifact としてアップロード
         uses: actions/upload-artifact@v4

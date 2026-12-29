@@ -69,7 +69,9 @@ Raspberry Pi Zero 2W をUSB HID（キーボード＋絶対座標マウス）と�
    - `main`へのpush・Pull Request・`workflow_dispatch`（手動実行）で生成される
    - コード署名は行っていないため、SmartScreen警告が出ることがある
 2. zipを任意のフォルダに展開する（`package.json` / `dist/` /
-   `electron.exe` / `node_modules/` がzip直下にある）
+   `node_modules/` に加え、Electronランタイム一式
+   （`electron.exe`・`ffmpeg.dll` 等のDLL・`resources/`・`locales/`）が
+   zip直下にある）
 3. 展開したフォルダで起動する:
 
    ```
