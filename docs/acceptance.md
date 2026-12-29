@@ -69,6 +69,9 @@ pi-kvmの実機受け入れ確認項目。セットアップ手順は
 ## 配布物（Windows）
 
 - [ ] GitHub Actions の `pi-kvm-windows-dist` artifact をダウンロードできる
-- [ ] zipを展開して `electron.exe .` でアプリが起動する
+- [ ] zipを展開すると `electron.exe` に加え `ffmpeg.dll` 等のElectronランタイム
+      （DLL・`resources/`・`locales/`）がzip直下に揃っている
+- [ ] 展開後、そのフォルダで `electron.exe .` を実行してアプリが起動する
+      （DLL欠落で起動しない事象＝issue #31 が再発していないこと）
 - [ ] 接続設定・トークン保存（safeStorage）が起動をまたいで維持される
       （`settings.json` に平文でトークンが書かれていないこと）
