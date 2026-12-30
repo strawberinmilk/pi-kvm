@@ -14,7 +14,7 @@
 - allowed_ips: 送信元IPの許可リスト（空なら全許可）。
   "192.0.2.0/24" のようなCIDRまたは単一IP "192.0.2.10" を書ける
 - hidg_kbd: キーボードHIDゴジェットデバイスのパス（既定/dev/hidg0）
-- hidg_mouse: 絶対座標マウスHIDゴジェットデバイスのパス（既定/dev/hidg1）
+- hidg_mouse: 相対座標マウスHIDゴジェットデバイスのパス（既定/dev/hidg1）
 - udc_state_path: UDC状態（configured/suspended等）を書いたファイルのパス。
   空なら起動時に /sys/class/udc を自動検出する（issue #29）
 """

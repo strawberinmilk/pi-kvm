@@ -18,11 +18,11 @@ from pi_kvm.protocol import (
     StreamDecoder,
     decode_frame,
     decode_kbd,
-    decode_mouse_abs,
+    decode_mouse_rel,
     encode_frame,
     encode_hello_frame,
     encode_kbd_frame,
-    encode_mouse_abs_frame,
+    encode_mouse_rel_frame,
 )
 
 GOLDEN_VECTORS_PATH = (
@@ -53,12 +53,12 @@ class GoldenVectorTest(unittest.TestCase):
         self.assertEqual(report.modifier, 0x02)
         self.assertEqual(report.usages, [4, 5, 6])
 
-    def test_mouse_abs_golden_report_fields(self):
+    def test_mouse_rel_golden_report_fields(self):
         frame = decode_frame(bytes.fromhex(GOLDEN_VECTORS["vectors"][3]["frame_hex"]))
-        report = decode_mouse_abs(frame)
+        report = decode_mouse_rel(frame)
         self.assertEqual(report.buttons, 0x03)  # 左＋右
-        self.assertEqual(report.x, 1000)
-        self.assertEqual(report.y, 2000)
+        self.assertEqual(report.dx, 1000)
+        self.assertEqual(report.dy, 2000)
         self.assertEqual(report.wheel, -1)
 
     def test_encode_helpers_match_golden(self):
@@ -71,7 +71,7 @@ class GoldenVectorTest(unittest.TestCase):
             GOLDEN_VECTORS["vectors"][2]["frame_hex"],
         )
         self.assertEqual(
-            encode_mouse_abs_frame(MouseReport(buttons=3, x=1000, y=2000, wheel=-1)).hex(),
+            encode_mouse_rel_frame(MouseReport(buttons=3, dx=1000, dy=2000, wheel=-1)).hex(),
             GOLDEN_VECTORS["vectors"][3]["frame_hex"],
         )
 
@@ -83,27 +83,27 @@ class EncodeDecodeTest(unittest.TestCase):
         self.assertEqual(report.modifier, 0x02)
         self.assertEqual(report.usages, [0x04, 0x05, 0x06])
 
-    def test_mouse_abs_roundtrip(self):
+    def test_mouse_rel_roundtrip(self):
         frame = decode_frame(
-            encode_mouse_abs_frame(MouseReport(buttons=0x01, x=100, y=200, wheel=1))
+            encode_mouse_rel_frame(MouseReport(buttons=0x01, dx=100, dy=200, wheel=1))
         )
-        report = decode_mouse_abs(frame)
+        report = decode_mouse_rel(frame)
         self.assertEqual(report.buttons, 0x01)
-        self.assertEqual(report.x, 100)
-        self.assertEqual(report.y, 200)
+        self.assertEqual(report.dx, 100)
+        self.assertEqual(report.dy, 200)
         self.assertEqual(report.wheel, 1)
 
     def test_oversize_payload_rejected(self):
         with self.assertRaises(ProtocolError):
             encode_frame(MessageType.ERROR, b"x" * 1025)
 
-    def test_mouse_coordinates_out_of_range(self):
+    def test_mouse_deltas_out_of_range(self):
         with self.assertRaises(ProtocolError):
-            encode_mouse_abs_frame(MouseReport(buttons=0, x=32768, y=0))
+            encode_mouse_rel_frame(MouseReport(buttons=0, dx=32768, dy=0))
         with self.assertRaises(ProtocolError):
-            encode_mouse_abs_frame(MouseReport(buttons=0, x=0, y=-1))
+            encode_mouse_rel_frame(MouseReport(buttons=0, dx=0, dy=-32768))
         with self.assertRaises(ProtocolError):
-            encode_mouse_abs_frame(MouseReport(buttons=0, x=0, y=0, wheel=128))
+            encode_mouse_rel_frame(MouseReport(buttons=0, dx=0, dy=0, wheel=128))
 
     def test_usage_too_long(self):
         with self.assertRaises(ProtocolError):
@@ -143,10 +143,10 @@ class MalformedFrameTest(unittest.TestCase):
         # KBDレポートは8バイトでなければならない
         with self.assertRaises(ProtocolError):
             decode_kbd(decode_frame(bytes([0x01, MessageType.KBD, 0x00, 0x07, 1, 0, 0, 0, 0, 0, 0, 0])))
-        # MOUSE_ABSレポートは6バイトでなければならない
+        # MOUSE_RELレポートは6バイトでなければならない
         with self.assertRaises(ProtocolError):
-            decode_mouse_abs(
-                decode_frame(bytes([0x01, MessageType.MOUSE_ABS, 0x00, 0x05, 0x00, 0x01, 0x02, 0x03]))
+            decode_mouse_rel(
+                decode_frame(bytes([0x01, MessageType.MOUSE_REL, 0x00, 0x05, 0x00, 0x01, 0x02, 0x03]))
             )
 
 
@@ -178,7 +178,7 @@ class StreamDecoderTest(unittest.TestCase):
         frames = decoder.feed(kbd + mouse)
         self.assertEqual(len(frames), 2)
         self.assertEqual(frames[0].type, MessageType.KBD)
-        self.assertEqual(frames[1].type, MessageType.MOUSE_ABS)
+        self.assertEqual(frames[1].type, MessageType.MOUSE_REL)
 
     def test_corrupt_stream_rejected(self):
         decoder = StreamDecoder()
@@ -193,7 +193,7 @@ class AuthGuardTest(unittest.TestCase):
         with self.assertRaises(ProtocolError):
             guard.assert_hid_allowed(Frame(type=MessageType.KBD, payload=bytes(8)))
         with self.assertRaises(ProtocolError):
-            guard.assert_hid_allowed(Frame(type=MessageType.MOUSE_ABS, payload=bytes(6)))
+            guard.assert_hid_allowed(Frame(type=MessageType.MOUSE_REL, payload=bytes(6)))
 
     def test_non_hid_frames_ok(self):
         guard = AuthGuard()

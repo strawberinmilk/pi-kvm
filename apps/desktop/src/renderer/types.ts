@@ -36,14 +36,8 @@ export interface PiKvmApi {
   // 入力掴みAPI（issue #7）
   inputGrab(grabbed: boolean): Promise<boolean>;
   inputKey(code: string, down: boolean): Promise<boolean>;
-  inputMouseMove(message: {
-    containerWidth: number;
-    containerHeight: number;
-    sourceWidth: number;
-    sourceHeight: number;
-    clientX: number;
-    clientY: number;
-  }): Promise<boolean>;
+  // 相対座標（ポインターロック中の movementX/Y）を送る（issue #36）。
+  inputMouseMove(message: { movementX: number; movementY: number }): Promise<boolean>;
   inputMouseButton(name: string, down: boolean): Promise<boolean>;
   inputMouseWheel(dy: number): Promise<boolean>;
   inputReleaseAll(): Promise<boolean>;

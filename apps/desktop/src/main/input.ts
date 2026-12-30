@@ -2,11 +2,10 @@
 //
 // - KeyboardTracker: KeyboardEvent.code → HID usage の変換表を持ち、押下状態を保持。
 //   押下／離脱のたびに「フル状態 report」を生成して onChange へ渡す（状態差分の同期）。
-// - computeVideoRect: レターボックスを考慮した映像の表示矩形を計算。
-// - clientToHid: 映像の表示矩形から絶対座標マウスの 0..32767 へ変換。
-// - MouseThrottler: 移動は最新座標だけを約125Hzに間引き、間引いている間に wheel を合算。
+// - MouseThrottler: 相対座標（移動量）を合算して約125Hzに間引送出し、
+//   間引いている間に wheel も合算する。
 
-import { encodeKbd, encodeMouseAbs, MouseButton } from "@pi-kvm/protocol";
+import { encodeKbd, encodeMouseRel, MouseButton } from "@pi-kvm/protocol";
 
 /**
  * KeyboardEvent.code（物理位置）→ HID usage ID の変換表。
@@ -200,82 +199,13 @@ export class KeyboardTracker {
   }
 }
 
-/** 映像の表示矩形。レターボックス（object-fit: contain）込みの実表示領域。 */
-export interface VideoRect {
-  /** 映像源の表示領域が収まるコンテナの幅（px） */
-  containerWidth: number;
-  containerHeight: number;
-  /** 映像源の解像度（px） */
-  sourceWidth: number;
-  sourceHeight: number;
-  /** レターボックス分の左右オフセット（px、0 以上） */
-  letterboxX: number;
-  /** レターボックス分の上下オフセット（px、0 以上） */
-  letterboxY: number;
-}
-
 /**
- * コンテナ内に object-fit: contain で収める映像の表示矩形を計算する。
- * 映像源の解像度からアスペクト比を保った表示領域とレターボックス位置を求める。
+ * int16（相対座標の移動量）に丸める。HID の相対マウス軸は符号付き16ビット。
+ * 合算オーバーフロー防止で境界にクランプする。
  */
-export function computeVideoRect(
-  containerWidth: number,
-  containerHeight: number,
-  sourceWidth: number,
-  sourceHeight: number,
-): VideoRect {
-  if (containerWidth <= 0 || containerHeight <= 0 || sourceWidth <= 0 || sourceHeight <= 0) {
-    return {
-      containerWidth: Math.max(containerWidth, 0),
-      containerHeight: Math.max(containerHeight, 0),
-      sourceWidth: Math.max(sourceWidth, 0),
-      sourceHeight: Math.max(sourceHeight, 0),
-      letterboxX: 0,
-      letterboxY: 0,
-    };
-  }
-  const scale = Math.min(containerWidth / sourceWidth, containerHeight / sourceHeight);
-  const displayW = sourceWidth * scale;
-  const displayH = sourceHeight * scale;
-  const letterboxX = (containerWidth - displayW) / 2;
-  const letterboxY = (containerHeight - displayH) / 2;
-  return {
-    containerWidth,
-    containerHeight,
-    sourceWidth,
-    sourceHeight,
-    letterboxX,
-    letterboxY,
-  };
-}
-
-/** 絶対座標マウス入力（0..32767）。 */
-export interface HidPosition {
-  x: number;
-  y: number;
-}
-
-const HID_AXIS_MAX = 32767;
-
-/**
- * 映像内のクライアント座標（px）を HID 絶対座標 0..32767 に変換する。
- * レターボックス（表示されない黒帯）内での座標は端にクランプする。
- * 小数は四捨五入。変換不能（矩形が0）なら 0 を返す。
- */
-export function clientToHid(rect: VideoRect, clientX: number, clientY: number): HidPosition {
-  const usableW = rect.containerWidth - 2 * rect.letterboxX;
-  const usableH = rect.containerHeight - 2 * rect.letterboxY;
-  if (usableW <= 0 || usableH <= 0) {
-    return { x: 0, y: 0 };
-  }
-  const nx = (clientX - rect.letterboxX) / usableW;
-  const ny = (clientY - rect.letterboxY) / usableH;
-  const cx = Math.min(Math.max(nx, 0), 1);
-  const cy = Math.min(Math.max(ny, 0), 1);
-  return {
-    x: Math.round(cx * HID_AXIS_MAX),
-    y: Math.round(cy * HID_AXIS_MAX),
-  };
+export function clampInt16(v: number): number {
+  const t = Math.trunc(v);
+  return Math.min(Math.max(t, -32768), 32767);
 }
 
 /** int8 に丸める（wheel は符号付き 1 バイト）。 */
@@ -284,14 +214,15 @@ export function clampInt8(v: number): number {
   return Math.min(Math.max(t, -128), 127);
 }
 
-/** 絶対座標マウスの report フレームを作る。 */
-export function makeMouseFrame(buttons: number, x: number, y: number, wheel: number): Uint8Array {
-  return encodeMouseAbs({ buttons, x, y, wheel: clampInt8(wheel) });
+/** 相対座標マウスの report フレームを作る。 */
+export function makeMouseFrame(buttons: number, dx: number, dy: number, wheel: number): Uint8Array {
+  return encodeMouseRel({ buttons, dx, dy, wheel: clampInt8(wheel) });
 }
 
 /**
- * マウス入力の間引き。移動は約125Hz（8ms間隔）で最新座標だけを送り、
- * 間引いている間に wheel を合算して次の report に載せる。
+ * マウス入力の間引き。移動量は約125Hz（8ms間隔）で合算して送り、
+ * 間引いている間に wheel も合算して次の report に載せる。
+ * 相対座標（issue #36）のため移動量は上書きではなく蓄積する。
  *
  * 実装は setTimeout を注入可能にしてあり、テストでは FakeClock で駆動する。
  */
@@ -309,8 +240,8 @@ export class MouseThrottler {
   private static readonly DEFAULT_TIMER = 0;
 
   private buttons = 0;
-  private pendingX = 0;
-  private pendingY = 0;
+  private pendingDx = 0;
+  private pendingDy = 0;
   private pendingWheel = 0;
   private lastSentAt = -Infinity;
   private timer: number | null = null;
@@ -331,12 +262,12 @@ export class MouseThrottler {
   }
 
   /**
-   * マウス移動。最初の報告は即時、以降は INTERVAL_MS 間隔で最新座標だけを送る。
-   * 待機中に呼ばれた座標は上書きされ、次回の flush で最新値が送出される。
+   * マウス移動（移動量）。最初の報告は即時、以降は INTERVAL_MS 間隔で合算値を送る。
+   * 待機中に呼ばれた移動量は蓄積され、次回の flush で合計値が送出される。
    */
-  move(x: number, y: number): void {
-    this.pendingX = x;
-    this.pendingY = y;
+  move(dx: number, dy: number): void {
+    this.pendingDx += dx;
+    this.pendingDy += dy;
     this.hasPendingMove = true;
     // 十分時間が経っていれば即時送出（初回・間隔超過時）。
     if (this.timer === null && this.now() - this.lastSentAt >= MouseThrottler.INTERVAL_MS) {
@@ -390,7 +321,9 @@ export class MouseThrottler {
     this.lastSentAt = t;
     const wheel = clampInt8(this.pendingWheel);
     this.pendingWheel = 0;
-    this.emit(this.buttons, this.pendingX, this.pendingY, wheel);
+    this.emit(this.buttons, clampInt16(this.pendingDx), clampInt16(this.pendingDy), wheel);
+    this.pendingDx = 0;
+    this.pendingDy = 0;
   }
 }
 

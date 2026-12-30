@@ -9,7 +9,7 @@ pi_kvm/protocol.py のバイナリフレームプロトコルでやり取りす�
 - 送信元IPの許可リストを設定できる（空なら全許可）。
 - 接続後、auth_timeout秒（既定5秒）以内にHELLO（トークン）が届かないと切断。
   トークンは定数時間比較（hmac.compare_digest）。一致でHELLO_OK、
-  不一致ならERRORを送って切断。認証前のKBD/MOUSE_ABSもERRORで切断。
+  不一致ならERRORを送って切断。認証前のKBD/MOUSE_RELもERRORで切断。
 - 認証が通ると、UDC状態ファイルを読み、
   その内容（UTF-8文字列）をSTATUSフレームのpayloadとして送る。
   udc_state_path が空または読めない場合は /sys/class/udc を自動検出する
@@ -22,7 +22,7 @@ pi_kvm/protocol.py のバイナリフレームプロトコルでやり取りす�
   （issue #35）。
 - RELEASE_ALLフレーム受信、クライアント切断、サーバ停止（SIGTERM）しても
   同様に全離しレポートを書く。
-- /dev/hidg0（キーボード）と /dev/hidg1（絶対マウス）へnonblockingに書き、
+- /dev/hidg0（キーボード）と /dev/hidg1（相対マウス）へnonblockingに書き、
   混雑時（EAGAIN）はマウスレポートを破棄する（pi_kvm.hidg参照）。
 - ログは標準出力へのみ出す。ファイルには一切書き込まない
   （突然の電源断に耐えるため）。
@@ -282,8 +282,8 @@ class KvmServer:
             # 書き込みに失敗しても例外にしないが、切り分けのためログは残す
             if not self._kbd_writer.write(protocol.encode_kbd_payload(report)):
                 logger.warning("キーボードレポートの書き込みに失敗しました: %r", report)
-        elif type_ == protocol.MessageType.MOUSE_ABS:
-            report = protocol.decode_mouse_abs(frame)
+        elif type_ == protocol.MessageType.MOUSE_REL:
+            report = protocol.decode_mouse_rel(frame)
             # デバイスが混雑して書けなければ破棄する（古いレポートを溜め込まない）
             if not self._mouse_writer.write(protocol.encode_mouse_payload(report)):
                 logger.debug("マウスレポートの書き込みを破棄しました（device混雑）")

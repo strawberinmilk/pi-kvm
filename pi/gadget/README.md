@@ -1,6 +1,6 @@
 # pi/gadget
 
-Pi Zero 2WのUSB GadgetをHID（キーボード＋絶対座標マウス）として構成するスクリプトと、systemd / Avahi 用の設定ファイル。
+Pi Zero 2WのUSB GadgetをHID（キーボード＋相対座標マウス）として構成するスクリプトと、systemd / Avahi 用の設定ファイル。
 
 ## ファイル
 
@@ -27,7 +27,8 @@ setup_hid.sh status  # 現状を表示
 ### 出力デバイス
 
 - `/dev/hidg0`: 8バイトreportのbootキーボード。usage/logical maximumを `0xFF` まで広げ、JIS配列のキーも通る。
-- `/dev/hidg1`: 6バイトreportの絶対座標マウス。X/Yは `0..32767`、ボタン5つ、ホイール付き。
+- `/dev/hidg1`: 6バイトreportの相対座標マウス。X/Yは移動量（signed 16ビット、`-32767..32767`）、ボタン5つ、ホイール付き。
+  絶対座標方式は廃止（デスクトップ側と同時更新のため後方互換なし）。
 
 ## テストゲート
 

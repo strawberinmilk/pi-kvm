@@ -23,8 +23,8 @@ import {
   encodeError,
   encodeKbd,
   decodeKbd,
-  encodeMouseAbs,
-  decodeMouseAbs,
+  encodeMouseRel,
+  decodeMouseRel,
   encodeKbdPayload,
   encodeMousePayload,
   bytesToHex,
@@ -39,8 +39,8 @@ interface GoldenVector {
   modifier?: number;
   usages?: number[];
   buttons?: number;
-  x?: number;
-  y?: number;
+  dx?: number;
+  dy?: number;
   wheel?: number;
   message?: string;
 }
@@ -103,9 +103,9 @@ describe("ゴールデンベクタ（共通JSONフィクスチャ）", () => {
       kbd.frame_hex
     );
 
-    const mouse = byName.get("mouse_abs")!;
+    const mouse = byName.get("mouse_rel")!;
     assert.equal(
-      bytesToHex(encodeMouseAbs({ buttons: mouse.buttons!, x: mouse.x!, y: mouse.y!, wheel: mouse.wheel! })),
+      bytesToHex(encodeMouseRel({ buttons: mouse.buttons!, dx: mouse.dx!, dy: mouse.dy!, wheel: mouse.wheel! })),
       mouse.frame_hex
     );
 
@@ -131,11 +131,11 @@ describe("ゴールデンベクタ（共通JSONフィクスチャ）", () => {
     assert.equal(report.modifier, kbd.modifier);
     assert.deepEqual(report.usages, kbd.usages);
 
-    const mouse = golden.vectors.find((v) => v.name === "mouse_abs")!;
-    const report2 = decodeMouseAbs(decodeFrame(fromHex(mouse.frame_hex)));
+    const mouse = golden.vectors.find((v) => v.name === "mouse_rel")!;
+    const report2 = decodeMouseRel(decodeFrame(fromHex(mouse.frame_hex)));
     assert.equal(report2.buttons, mouse.buttons);
-    assert.equal(report2.x, mouse.x);
-    assert.equal(report2.y, mouse.y);
+    assert.equal(report2.dx, mouse.dx);
+    assert.equal(report2.dy, mouse.dy);
     assert.equal(report2.wheel, mouse.wheel);
   });
 
@@ -184,13 +184,13 @@ describe("不正フレーム", () => {
 
   it("HIDレポートの長さが不正ならデコードが例外", () => {
     assert.throws(() => decodeKbd({ type: MessageType.KBD, payload: new Uint8Array(7) }), ProtocolError);
-    assert.throws(() => decodeMouseAbs({ type: MessageType.MOUSE_ABS, payload: new Uint8Array(5) }), ProtocolError);
+    assert.throws(() => decodeMouseRel({ type: MessageType.MOUSE_REL, payload: new Uint8Array(5) }), ProtocolError);
   });
 
-  it("マウス座標が範囲外ならencodeが例外", () => {
-    const base = { buttons: MouseButton.LEFT, x: 10, y: 10, wheel: 0 };
-    assert.throws(() => encodeMousePayload({ ...base, x: 32768 }), ProtocolError);
-    assert.throws(() => encodeMousePayload({ ...base, y: -1 }), ProtocolError);
+  it("マウス移動量が範囲外ならencodeが例外", () => {
+    const base = { buttons: MouseButton.LEFT, dx: 10, dy: 10, wheel: 0 };
+    assert.throws(() => encodeMousePayload({ ...base, dx: 32768 }), ProtocolError);
+    assert.throws(() => encodeMousePayload({ ...base, dy: -32768 }), ProtocolError);
     assert.throws(() => encodeMousePayload({ ...base, wheel: 128 }), ProtocolError);
   });
 
@@ -243,7 +243,7 @@ describe("StreamParser（途中切れ・分割配信）", () => {
 });
 
 describe("AuthGuard（認証前のHID拒否）", () => {
-  it("未認証ならKBD・MOUSE_ABSが拒否される", () => {
+  it("未認証ならKBD・MOUSE_RELが拒否される", () => {
     const guard = new AuthGuard();
     const kbd = decodeFrame(fromHex("010300080200040506000000"));
     const mouse = decodeFrame(fromHex("0104000603e803d007ff"));

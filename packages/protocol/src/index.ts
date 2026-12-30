@@ -20,7 +20,7 @@ export const MAX_PAYLOAD_LENGTH = 1024;
 /** キーボードHIDレポートの長さ（バイト）。 */
 export const KBD_REPORT_LENGTH = 8;
 
-/** 絶対座標マウスHIDレポートの長さ（バイト）。 */
+/** 相対座標マウスHIDレポートの長さ（バイト）。 */
 export const MOUSE_REPORT_LENGTH = 6;
 
 /** フレーム種別。 */
@@ -28,7 +28,7 @@ export const enum MessageType {
   HELLO = 0x01,
   HELLO_OK = 0x02,
   KBD = 0x03,
-  MOUSE_ABS = 0x04,
+  MOUSE_REL = 0x04,
   PING = 0x05,
   PONG = 0x06,
   RELEASE_ALL = 0x07,
@@ -67,14 +67,14 @@ export interface KbdReport {
   usages: number[];
 }
 
-/** 絶対座標マウスHIDレポート（6バイト）。 */
+/** 相対座標マウスHIDレポート（6バイト）。 */
 export interface MouseReport {
   /** ボタンbitmask（MouseButton参照） */
   buttons: number;
-  /** X座標（0..32767） */
-  x: number;
-  /** Y座標（0..32767） */
-  y: number;
+  /** X方向の移動量（-32767..32767） */
+  dx: number;
+  /** Y方向の移動量（-32767..32767） */
+  dy: number;
   /** ホイール量（int8） */
   wheel: number;
 }
@@ -83,7 +83,7 @@ const KNOWN_TYPES = new Set<number>([
   MessageType.HELLO,
   MessageType.HELLO_OK,
   MessageType.KBD,
-  MessageType.MOUSE_ABS,
+  MessageType.MOUSE_REL,
   MessageType.PING,
   MessageType.PONG,
   MessageType.RELEASE_ALL,
@@ -174,7 +174,7 @@ export class StreamParser {
   }
 }
 
-/** 認証状態の管理。HELLO_OKの確認までHIDフレーム（KBD/MOUSE_ABS）を受け付けない。 */
+/** 認証状態の管理。HELLO_OKの確認までHIDフレーム（KBD/MOUSE_REL）を受け付けない。 */
 export class AuthGuard {
   private authenticated = false;
 
@@ -190,7 +190,7 @@ export class AuthGuard {
 
   /** 受け取るフレームを検査する。未認証でHIDフレームなら ProtocolError。 */
   assertHidAllowed(frame: Frame): void {
-    const isHid = frame.type === MessageType.KBD || frame.type === MessageType.MOUSE_ABS;
+    const isHid = frame.type === MessageType.KBD || frame.type === MessageType.MOUSE_REL;
     if (isHid && !this.authenticated) {
       throw new ProtocolError("認証前のHIDフレームは受け付けられません");
     }
@@ -274,15 +274,15 @@ export function decodeKbd(frame: Frame): KbdReport {
   return decodeKbdPayload(frame.payload);
 }
 
-/** 絶対座標マウスHIDレポートのpayload（6バイト）をエンコードする。 */
+/** 相対座標マウスHIDレポートのpayload（6バイト）をエンコードする。 */
 export function encodeMousePayload(report: MouseReport): Uint8Array {
-  const checkCoord = (value: number, name: string): void => {
-    if (value < 0 || value > 32767 || !Number.isInteger(value)) {
-      throw new ProtocolError(`${name}が0..32767の整数ではありません: ${value}`);
+  const checkDelta = (value: number, name: string): void => {
+    if (value < -32767 || value > 32767 || !Number.isInteger(value)) {
+      throw new ProtocolError(`${name}がint16の範囲外です: ${value}`);
     }
   };
-  checkCoord(report.x, "x");
-  checkCoord(report.y, "y");
+  checkDelta(report.dx, "dx");
+  checkDelta(report.dy, "dy");
   if (report.buttons < 0 || report.buttons > 0xff || !Number.isInteger(report.buttons)) {
     throw new ProtocolError("buttonsが0..255の整数ではありません");
   }
@@ -292,13 +292,13 @@ export function encodeMousePayload(report: MouseReport): Uint8Array {
   const payload = new Uint8Array(MOUSE_REPORT_LENGTH);
   const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
   payload[0] = report.buttons;
-  view.setUint16(1, report.x, true); // LE
-  view.setUint16(3, report.y, true); // LE
+  view.setInt16(1, report.dx, true); // LE
+  view.setInt16(3, report.dy, true); // LE
   new Int8Array(payload.buffer, payload.byteOffset + 5, 1)[0] = report.wheel;
   return payload;
 }
 
-/** 絶対座標マウスHIDレポートのpayloadをデコードする。長さが6でなければ ProtocolError。 */
+/** 相対座標マウスHIDレポートのpayloadをデコードする。長さが6でなければ ProtocolError。 */
 export function decodeMousePayload(payload: Uint8Array): MouseReport {
   if (payload.length !== MOUSE_REPORT_LENGTH) {
     throw new ProtocolError(`マウスレポートが${MOUSE_REPORT_LENGTH}バイトではありません`);
@@ -306,19 +306,19 @@ export function decodeMousePayload(payload: Uint8Array): MouseReport {
   const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
   return {
     buttons: payload[0],
-    x: view.getUint16(1, true), // LE
-    y: view.getUint16(3, true), // LE
+    dx: view.getInt16(1, true), // LE
+    dy: view.getInt16(3, true), // LE
     wheel: new Int8Array(payload.buffer, payload.byteOffset + 5, 1)[0],
   };
 }
 
-/** MOUSE_ABSフレームをエンコードする。 */
-export function encodeMouseAbs(report: MouseReport): Uint8Array {
-  return encodeFrame(MessageType.MOUSE_ABS, encodeMousePayload(report));
+/** MOUSE_RELフレームをエンコードする。 */
+export function encodeMouseRel(report: MouseReport): Uint8Array {
+  return encodeFrame(MessageType.MOUSE_REL, encodeMousePayload(report));
 }
 
-/** MOUSE_ABSフレームからマウスHIDレポートを取り出す。 */
-export function decodeMouseAbs(frame: Frame): MouseReport {
+/** MOUSE_RELフレームからマウスHIDレポートを取り出す。 */
+export function decodeMouseRel(frame: Frame): MouseReport {
   return decodeMousePayload(frame.payload);
 }
 

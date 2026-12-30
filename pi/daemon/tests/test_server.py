@@ -196,7 +196,7 @@ class AuthTests(_ServerTestBase):
 
 
 class InputFrameTests(_ServerTestBase):
-    """KBD／MOUSE_ABS／PINGフレームと不正フレームの処理。"""
+    """KBD／MOUSE_REL／PINGフレームと不正フレームの処理。"""
 
     def test_kbd_frame_written_to_hidg(self):
         sock = self._connect()
@@ -211,8 +211,8 @@ class InputFrameTests(_ServerTestBase):
     def test_mouse_frame_written_to_hidg(self):
         sock = self._connect()
         self._authenticate(sock)
-        report = protocol.MouseReport(buttons=0x01, x=100, y=200)
-        sock.sendall(protocol.encode_mouse_abs_frame(report))
+        report = protocol.MouseReport(buttons=0x01, dx=100, dy=200)
+        sock.sendall(protocol.encode_mouse_rel_frame(report))
         data = self._wait_hidg(self._hidg_mouse)
         self.assertTrue(data.startswith(protocol.encode_mouse_payload(report)))
         sock.close()
