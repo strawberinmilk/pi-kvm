@@ -337,16 +337,18 @@ class SetupHidTests(unittest.TestCase):
             mouse_desc = open(os.path.join(gadget_path, "functions", "hid.mouse", "report_desc"), "rb").read()
             self.assertEqual(kbd_desc[:4], b"\x05\x01\x09\x06")  # Keyboard usage
             self.assertEqual(mouse_desc[:4], b"\x05\x01\x09\x02")  # Mouse usage
-            # 修正後の記述子の長さ（kbd 31バイト / mouse 60バイト）
+            # 修正後の記述子の長さ（kbd 35バイト / mouse 60バイト）
             # mouseはissue #36で相対座標化（Logical Min -32767の符号付きX/Y）
-            self.assertEqual(len(kbd_desc), 31)
+            self.assertEqual(len(kbd_desc), 35)
             self.assertEqual(len(mouse_desc), 60)
-            # issue #40: 相対X/YのLogical Min/Maxのタグが正しいこと。
-            # 誤ったタグ（0x16=Logical Min 16bit系 等）だとOS側が
-            # 座標を符号なし扱いし、カーソルが左上へ戻り続ける。
-            # Logical Min(-32767) は 0x15+2バイト値、Logical Max(32767)
-            # は 0x25+2バイト値で宣言する（wheelは0x15/0x25+1バイト）。
-            self.assertIn(b"\x15\x01\x80\x25\xff\x7f", mouse_desc)
+            # issue #43: 相対X/YのLogical Min/Maxは16ビットデータ幅の
+            # 項目（タグ 0x16=Logical Minimum 2バイト / 0x26=Logical
+            # Maximum 2バイト）。旧版は 0x15/0x25（1バイト）のタグだったため
+            # 後続バイトを項目境界と誤認し、記述子全体が不正になった。
+            # Logical Min(-32767)=0x8001、Logical Max(32767)=0x7FFF。
+            # 詳細な構造検証は test_hid_report_desc.py を参照。
+            self.assertIn(b"\x16\x01\x80", mouse_desc)
+            self.assertIn(b"\x26\xff\x7f", mouse_desc)
             # UDCバインドまで完了していること
             self.assertIn(
                 UDC_NAME,
