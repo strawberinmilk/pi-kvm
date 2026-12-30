@@ -28,9 +28,15 @@ class NormalFileTests(unittest.TestCase):
             self.assertEqual(f.read(), b"\x02\x00\x04\x00\x00\x00\x00\x00")
 
     def test_write_without_open(self):
-        """openしていないWriterは書き込み時に失敗（False）を返す。"""
+        """openしていないWriterは書き込み時に失敗（False）を返す。
+
+        黙ってFalseを返すと切り分けが難しくなるため（issue #35）、
+        警告ログも残ることを確認する。
+        """
         writer = ReportWriter("/dev/null", "テストデバイス")
-        self.assertFalse(writer.write(b"abc"))
+        with self.assertLogs("pi_kvm.hidg", level="WARNING") as logs:
+            self.assertFalse(writer.write(b"abc"))
+        self.assertIn("テストデバイス", logs.output[0])
 
     def test_open_failure(self):
         """開けないパスは open が False。"""

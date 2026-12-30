@@ -39,6 +39,10 @@ class ReportWriter:
         デバイスが混雑していてEAGAINなら残りを破棄して False を返す（溜め込まない）。
         """
         if self._fd is None:
+            # 開けていない（開けなかった）まま書くことはあり得ない。
+            # 呼び出し側がopen()の失敗ログを出していないと切り分けが
+            # 難しくなるため、ここにも目印のログを残す（issue #35）。
+            logger.warning("%sが未開封のためレポート%dバイトを破棄しました", self._name, len(data))
             return False
         view = memoryview(data)
         while len(view) > 0:
