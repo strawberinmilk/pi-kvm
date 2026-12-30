@@ -27,12 +27,18 @@ def main(argv: list[str] | None = None) -> int:
         required=True,
         help="設定ファイル（JSON）のパス",
     )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="DEBUGログも出す（HIDレポートの受信・書き込み記録。issue #39の切り分け用）",
+    )
     args = parser.parse_args(argv)
 
-    # ログは標準出力へ（ファイルには一切書かない）
+    # ログは標準出力へ（ファイルには一切書かない）。
+    # --debug時はHIDレポートの受信記録など細かなログも出す（issue #39）。
     logging.basicConfig(
         stream=sys.stdout,
-        level=logging.INFO,
+        level=logging.DEBUG if args.debug else logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
 

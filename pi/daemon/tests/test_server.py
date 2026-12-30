@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 import os
 import socket
 import tempfile
@@ -155,6 +156,73 @@ class _ServerTestBase(unittest.TestCase):
         self.assertEqual(mouse, bytes(len(mouse)))
         self.assertEqual(len(kbd) % 8, 0)
         self.assertEqual(len(mouse) % 6, 0)
+
+
+class _RecordHandler(logging.Handler):
+    """ログメッセージを内存上に記録しておくハンドラ（実機切り分けログの検証用）。
+
+    server.run()はsetUp内の別スレッドで始まるため、コンテキストマネージャの
+    assertLogsでは起動時ログを取りこぼせない。ハンドラを先に仕込んでおく。
+    """
+
+    def __init__(self):
+        super().__init__(level=logging.DEBUG)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+    def joined(self) -> str:
+        return "\n".join(self.messages)
+
+
+class DiagnosticLogTests(_ServerTestBase):
+    """実機切り分け用ログの検証（issue #39）。
+
+    - 起動時にキーボード／マウスのHIDデバイスパスをログへ出すこと
+      （gadgetのfunctions順序と /dev/hidg0・hidg1 の対応確認用）。
+    - KBD／MOUSE_RELフレーム受信時にHIDレポートのエンコード結果をDEBUGログへ
+      残すこと。ただし認証トークンはどこにも出さないこと。
+    """
+
+    def setUp(self, allowed_ips=()):  # type: ignore[type-arg]
+        # ハンドラとloggerのレベルをsuper().setUp()（サーバ起動）の前に仕込む。
+        self._logger = logging.getLogger("pi_kvm.server")
+        self._handler = _RecordHandler()
+        self._old_level = self._logger.level
+        self._logger.setLevel(logging.DEBUG)
+        self._logger.addHandler(self._handler)
+        super().setUp(allowed_ips=allowed_ips)
+
+    def tearDown(self):
+        super().tearDown()
+        self._logger.removeHandler(self._handler)
+        self._logger.setLevel(self._old_level)
+
+    def test_startup_logs_hid_device_paths(self):
+        # 起動時に設定済みパスがそのままログされること。
+        self.assertIn(self._hidg_kbd, self._handler.joined())
+        self.assertIn(self._hidg_mouse, self._handler.joined())
+
+    def test_kbd_frame_receipt_is_logged(self):
+        sock = self._connect()
+        self._authenticate(sock)
+        report = protocol.KbdReport(modifier=0x02, usages=[4])
+        sock.sendall(protocol.encode_kbd_frame(report))
+        # 受信ログ（payloadのhex）が出力されるまでpollする。
+        self._wait_for(lambda: protocol.to_hex(protocol.encode_kbd_payload(report)) in self._handler.joined())
+        # 認証トークンはログへ出さない。
+        self.assertNotIn("secret-token", self._handler.joined())
+        sock.close()
+
+    def test_mouse_frame_receipt_is_logged(self):
+        sock = self._connect()
+        self._authenticate(sock)
+        report = protocol.MouseReport(buttons=0x01, dx=100, dy=200)
+        sock.sendall(protocol.encode_mouse_rel_frame(report))
+        self._wait_for(lambda: protocol.to_hex(protocol.encode_mouse_payload(report)) in self._handler.joined())
+        self.assertNotIn("secret-token", self._handler.joined())
+        sock.close()
 
 
 class AuthTests(_ServerTestBase):
