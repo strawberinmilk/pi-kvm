@@ -93,6 +93,12 @@ class KvmServer:
 
     def run(self) -> None:
         """待ち受けを開始し、停止するまで繰り返す。"""
+        # 実機の切り分け（issue #39）のため、どのHIDデバイスを使うのか
+        # 起動時に必ずログへ出す。gadgetのfunctions作成順と
+        # /dev/hidg0・hidg1の対応がdaemon設定と一致しているか
+        # （journalctlや標準出力）で確認できるようにする。
+        logger.info("キーボードHIDデバイス: %s", self._config.hidg_kbd)
+        logger.info("マウスHIDデバイス: %s", self._config.hidg_mouse)
         # hidgを開けなかった場合は切り分けのため目立つログを残す
         # （開けないまま全離し／レポート書き込みが失敗し続ける）。
         if not self._kbd_writer.open():
@@ -279,13 +285,33 @@ class KvmServer:
             self._send_frame_quietly(conn, protocol.encode_pong_frame())
         elif type_ == protocol.MessageType.KBD:
             report = protocol.decode_kbd(frame)
+            # 実機の切り分け（issue #39）: フレームを受け取れたことと
+            # エンコード結果をDEBUGログに残す（--debug時に出力される）。
+            # トークンは含めない（HIDレポートのみを記録する）。
+            payload = protocol.encode_kbd_payload(report)
+            logger.debug(
+                "KBDフレーム受信: modifier=0x%02x usages=%s payload=%s",
+                report.modifier,
+                [hex(u) for u in report.usages],
+                protocol.to_hex(payload),
+            )
             # 書き込みに失敗しても例外にしないが、切り分けのためログは残す
-            if not self._kbd_writer.write(protocol.encode_kbd_payload(report)):
+            if not self._kbd_writer.write(payload):
                 logger.warning("キーボードレポートの書き込みに失敗しました: %r", report)
         elif type_ == protocol.MessageType.MOUSE_REL:
             report = protocol.decode_mouse_rel(frame)
+            # 実機の切り分け（issue #39）: 同上（トークンは含めない）。
+            payload = protocol.encode_mouse_payload(report)
+            logger.debug(
+                "MOUSE_RELフレーム受信: buttons=0x%02x dx=%d dy=%d wheel=%d payload=%s",
+                report.buttons,
+                report.dx,
+                report.dy,
+                report.wheel,
+                protocol.to_hex(payload),
+            )
             # デバイスが混雑して書けなければ破棄する（古いレポートを溜め込まない）
-            if not self._mouse_writer.write(protocol.encode_mouse_payload(report)):
+            if not self._mouse_writer.write(payload):
                 logger.debug("マウスレポートの書き込みを破棄しました（device混雑）")
         elif type_ == protocol.MessageType.RELEASE_ALL:
             self.release_all()
