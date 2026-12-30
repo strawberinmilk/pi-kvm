@@ -15,8 +15,11 @@ pi_kvm/protocol.py のバイナリフレームプロトコルでやり取りす�
   udc_state_path が空または読めない場合は /sys/class/udc を自動検出する
   （実機のUDC名はボードごとに違うため、設定ファイルに固定名を書くと
   食い違う。issue #29）。
-- heartbeat: クライアントから1秒間データが途絶えると、全キー／全ボタンを
-  離すHIDレポートを送る（接続は維持）。
+- heartbeat: クライアントから一定時間（HEARTBEAT_TIMEOUT）データが途絶えると、
+  全キー／全ボタンを離すHIDレポートを送る（接続は維持）。
+  途絶検知時間はメイン機アプリのPING送信間隔（既定5秒）より十分に長くする。
+  短すぎるとキー入力中に途絶と誤認して全離しし、キーが入力されない
+  （issue #35）。
 - RELEASE_ALLフレーム受信、クライアント切断、サーバ停止（SIGTERM）しても
   同様に全離しレポートを書く。
 - /dev/hidg0（キーボード）と /dev/hidg1（絶対マウス）へnonblockingに書き、
@@ -40,7 +43,13 @@ from .hidg import ReportWriter
 logger = logging.getLogger("pi_kvm.server")
 
 # heartbeatの猶予（秒）。この時間データが来ないと全離しする。
-HEARTBEAT_TIMEOUT = 1.0
+#
+# メイン機アプリは入力がない間もPINGを5秒間隔（packages/protocol側の
+# DEFAULT_HEARTBEAT_INTERVAL_MS = 5000）で送るため、この値は5秒より
+# 明確に長くする必要がある。以前は1.0秒で、キー入力の合間（1秒以上
+# 無入力）のたびに全離しが起きて、キーが対象PCに届いていなかった
+# （issue #35）。10秒（PINGの2周分）を設ける。
+HEARTBEAT_TIMEOUT = 10.0
 
 # 全離しHIDレポート（modifier=0・usage全0 / buttons=0・座標0・ホイール0）
 RELEASE_ALL_KBD_PAYLOAD = bytes(8)
@@ -84,8 +93,12 @@ class KvmServer:
 
     def run(self) -> None:
         """待ち受けを開始し、停止するまで繰り返す。"""
-        self._kbd_writer.open()
-        self._mouse_writer.open()
+        # hidgを開けなかった場合は切り分けのため目立つログを残す
+        # （開けないまま全離し／レポート書き込みが失敗し続ける）。
+        if not self._kbd_writer.open():
+            logger.warning("キーボードHIDデバイスを開けませんでした。キー入力は対象PCに届きません")
+        if not self._mouse_writer.open():
+            logger.warning("マウスHIDデバイスを開けませんでした。マウス入力は対象PCに届きません")
         server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         server_socket.bind((self._host, self._config.port))
@@ -166,8 +179,8 @@ class KvmServer:
             try:
                 chunk = conn.recv(65536)
             except socket.timeout:
-                # heartbeatが1秒途絶れたら全離し（接続は維持する）
-                logger.info("heartbeat途絶のため全離ししました: %s", addr[0])
+                # HEARTBEAT_TIMEOUT秒データが来たら全離し（接続は維持する）
+                logger.info("heartbeat途絶（%0.1f秒無データ）のため全離ししました: %s", HEARTBEAT_TIMEOUT, addr[0])
                 self.release_all()
                 continue
             if not chunk:
@@ -266,11 +279,14 @@ class KvmServer:
             self._send_frame_quietly(conn, protocol.encode_pong_frame())
         elif type_ == protocol.MessageType.KBD:
             report = protocol.decode_kbd(frame)
-            self._kbd_writer.write(protocol.encode_kbd_payload(report))
+            # 書き込みに失敗しても例外にしないが、切り分けのためログは残す
+            if not self._kbd_writer.write(protocol.encode_kbd_payload(report)):
+                logger.warning("キーボードレポートの書き込みに失敗しました: %r", report)
         elif type_ == protocol.MessageType.MOUSE_ABS:
             report = protocol.decode_mouse_abs(frame)
             # デバイスが混雑して書けなければ破棄する（古いレポートを溜め込まない）
-            self._mouse_writer.write(protocol.encode_mouse_payload(report))
+            if not self._mouse_writer.write(protocol.encode_mouse_payload(report)):
+                logger.debug("マウスレポートの書き込みを破棄しました（device混雑）")
         elif type_ == protocol.MessageType.RELEASE_ALL:
             self.release_all()
         else:

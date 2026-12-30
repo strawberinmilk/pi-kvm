@@ -270,15 +270,44 @@ class FailsafeTests(_ServerTestBase):
 
     def test_release_all_on_heartbeat_timeout_and_connection_survives(self):
         # heartbeatが途絶えても接続は維持され、PINGには返事をする。
-        sock = self._connect()
-        self._authenticate(sock)
-        time.sleep(server_mod.HEARTBEAT_TIMEOUT + 0.5)
-        self._assert_release_all()
-        # 接続はまだ生きている。
-        sock.sendall(protocol.encode_ping_frame())
-        frame = self._recv_frame(sock)
-        self.assertEqual(frame.type, protocol.MessageType.PONG)
-        sock.close()
+        # 本番のHEARTBEAT_TIMEOUT（10秒）だと遅くなるため、短く差し替えて検証する。
+        with mock.patch.object(server_mod, "HEARTBEAT_TIMEOUT", 0.4):
+            sock = self._connect()
+            self._authenticate(sock)
+            time.sleep(0.9)
+            self._assert_release_all()
+            # 接続はまだ生きている。
+            sock.sendall(protocol.encode_ping_frame())
+            frame = self._recv_frame(sock)
+            self.assertEqual(frame.type, protocol.MessageType.PONG)
+            sock.close()
+
+    def test_ping_within_timeout_prevents_release_all(self):
+        """
+        issue #35の回帰テスト。
+        以前はHEARTBEAT_TIMEOUTが1.0秒で、キー入力の合間（1秒以上無入力）
+        ごとに全離しが起きて、キーが対象PCに届いていなかった。
+        タイムアウト内にPINGが届いていれば全離しされないことを検証する。
+        """
+        with mock.patch.object(server_mod, "HEARTBEAT_TIMEOUT", 0.4):
+            sock = self._connect()
+            self._authenticate(sock)
+            report = protocol.KbdReport(modifier=0x02, usages=[4])
+            sock.sendall(protocol.encode_kbd_frame(report))
+            # タイムアウト（0.4秒）より長い間、0.15秒間隔でPINGを送り続ける。
+            deadline = time.monotonic() + 1.2
+            while time.monotonic() < deadline:
+                time.sleep(0.15)
+                sock.sendall(protocol.encode_ping_frame())
+                pong = self._recv_frame(sock)
+                self.assertEqual(pong.type, protocol.MessageType.PONG)
+            # キーボード hidg にはKBDレポートだけが書き込まれていること。
+            # 全離しのゼロレポートが混入していないことを確認する。
+            data = self._read_hidg(self._hidg_kbd)
+            self.assertEqual(data, protocol.encode_kbd_payload(report))
+            # マウス側にも全離しが書かれていないこと。
+            self.assertEqual(self._read_hidg(self._hidg_mouse), b"")
+            sock.close()
 
     def test_stop_releases_all_keys(self):
         # stop()（SIGTERM相当）でも全離しレポートが書かれる。
@@ -288,6 +317,16 @@ class FailsafeTests(_ServerTestBase):
         self._thread.join(timeout=5.0)
         self._assert_release_all()
         sock.close()
+
+
+class HeartbeatConfigTests(unittest.TestCase):
+    """heartbeat設定の回帰ガード（issue #35）。"""
+
+    def test_heartbeat_timeout_exceeds_client_ping_interval(self):
+        # メイン機アプリはPINGを5秒間隔で送る。HEARTBEAT_TIMEOUTが
+        # これ以下だとキー入力の合間を途絶と誤認して全離しし、
+        # キーボード入力が対象PCに届かなくなる（issue #35）。
+        self.assertGreater(server_mod.HEARTBEAT_TIMEOUT, 5.0)
 
 
 class HostBindingTests(unittest.TestCase):
