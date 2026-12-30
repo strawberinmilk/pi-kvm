@@ -26,7 +26,7 @@ class MessageType:
     HELLO = 0x01
     HELLO_OK = 0x02
     KBD = 0x03
-    MOUSE_ABS = 0x04
+    MOUSE_REL = 0x04
     PING = 0x05
     PONG = 0x06
     RELEASE_ALL = 0x07
@@ -49,7 +49,7 @@ _KNOWN_TYPES = frozenset(
         MessageType.HELLO,
         MessageType.HELLO_OK,
         MessageType.KBD,
-        MessageType.MOUSE_ABS,
+        MessageType.MOUSE_REL,
         MessageType.PING,
         MessageType.PONG,
         MessageType.RELEASE_ALL,
@@ -81,11 +81,11 @@ class KbdReport:
 
 @dataclass(frozen=True)
 class MouseReport:
-    """絶対座標マウスHIDレポート（6バイト）。"""
+    """相対座標マウスHIDレポート（6バイト）。"""
 
     buttons: int  # ボタンbitmask（MouseButton参照）
-    x: int  # X座標（0..32767）
-    y: int  # Y座標（0..32767）
+    dx: int  # X方向の移動量（-32767..32767）
+    dy: int  # Y方向の移動量（-32767..32767）
     wheel: int = 0  # ホイール量（int8）
 
 
@@ -165,7 +165,7 @@ class StreamDecoder:
 
 
 class AuthGuard:
-    """認証状態の管理。HELLO_OKの確認までHIDフレーム（KBD/MOUSE_ABS）を受け付けない。"""
+    """認証状態の管理。HELLO_OKの確認までHIDフレーム（KBD/MOUSE_REL）を受け付けない。"""
 
     def __init__(self) -> None:
         self._authenticated = False
@@ -181,7 +181,7 @@ class AuthGuard:
 
     def assert_hid_allowed(self, frame: Frame) -> None:
         """受け取るフレームを検査する。未認証でHIDフレームなら ProtocolError。"""
-        if frame.type in (MessageType.KBD, MessageType.MOUSE_ABS) and not self._authenticated:
+        if frame.type in (MessageType.KBD, MessageType.MOUSE_REL) and not self._authenticated:
             raise ProtocolError("認証前のHIDフレームは受け付けられません")
 
 
@@ -286,45 +286,45 @@ def decode_kbd(frame: Frame) -> KbdReport:
 
 
 def encode_mouse_payload(report: MouseReport) -> bytes:
-    """絶対座標マウスHIDレポートのpayload（6バイト）をエンコードする。"""
-    if not (0 <= report.x <= 32767):
-        raise ProtocolError(f"xが0..32767の範囲外です: {report.x}")
-    if not (0 <= report.y <= 32767):
-        raise ProtocolError(f"yが0..32767の範囲外です: {report.y}")
+    """相対座標マウスHIDレポートのpayload（6バイト）をエンコードする。"""
+    if not (-32767 <= report.dx <= 32767):
+        raise ProtocolError(f"dxが-32767..32767の範囲外です: {report.dx}")
+    if not (-32767 <= report.dy <= 32767):
+        raise ProtocolError(f"dyが-32767..32767の範囲外です: {report.dy}")
     if not (0 <= report.buttons <= 0xFF):
         raise ProtocolError("buttonsが0..255の範囲外です")
     if not (-128 <= report.wheel <= 127):
         raise ProtocolError(f"wheelがint8の範囲外です: {report.wheel}")
     return (
         bytes([report.buttons])
-        + report.x.to_bytes(2, "little")
-        + report.y.to_bytes(2, "little")
+        + report.dx.to_bytes(2, "little", signed=True)
+        + report.dy.to_bytes(2, "little", signed=True)
         + report.wheel.to_bytes(1, "little", signed=True)
     )
 
 
 def decode_mouse_payload(payload: bytes) -> MouseReport:
-    """絶対座標マウスHIDレポートのpayloadをデコードする。長さが6でなければ ProtocolError。"""
+    """相対座標マウスHIDレポートのpayloadをデコードする。長さが6でなければ ProtocolError。"""
     if len(payload) != MOUSE_REPORT_LENGTH:
         raise ProtocolError(f"マウスレポートが{MOUSE_REPORT_LENGTH}バイトではありません")
     return MouseReport(
         buttons=payload[0],
-        x=int.from_bytes(payload[1:3], "little"),
-        y=int.from_bytes(payload[3:5], "little"),
+        dx=int.from_bytes(payload[1:3], "little", signed=True),
+        dy=int.from_bytes(payload[3:5], "little", signed=True),
         wheel=int.from_bytes(payload[5:6], "little", signed=True),
     )
 
 
-def encode_mouse_abs(report: MouseReport) -> Frame:
-    """MOUSE_ABSフレームをエンコードする。"""
-    return Frame(type=MessageType.MOUSE_ABS, payload=encode_mouse_payload(report))
+def encode_mouse_rel(report: MouseReport) -> Frame:
+    """MOUSE_RELフレームをエンコードする。"""
+    return Frame(type=MessageType.MOUSE_REL, payload=encode_mouse_payload(report))
 
 
-def encode_mouse_abs_frame(report: MouseReport) -> bytes:
-    """MOUSE_ABSフレームのバイト列。"""
-    return encode_frame(MessageType.MOUSE_ABS, encode_mouse_payload(report))
+def encode_mouse_rel_frame(report: MouseReport) -> bytes:
+    """MOUSE_RELフレームのバイト列。"""
+    return encode_frame(MessageType.MOUSE_REL, encode_mouse_payload(report))
 
 
-def decode_mouse_abs(frame: Frame) -> MouseReport:
-    """MOUSE_ABSフレームからマウスHIDレポートを取り出す。"""
+def decode_mouse_rel(frame: Frame) -> MouseReport:
+    """MOUSE_RELフレームからマウスHIDレポートを取り出す。"""
     return decode_mouse_payload(frame.payload)

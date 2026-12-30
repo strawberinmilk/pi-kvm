@@ -45,14 +45,8 @@ const api = {
   inputKey(code: string, down: boolean): Promise<boolean> {
     return ipcRenderer.invoke("input:key", code, down) as Promise<boolean>;
   },
-  inputMouseMove(message: {
-    containerWidth: number;
-    containerHeight: number;
-    sourceWidth: number;
-    sourceHeight: number;
-    clientX: number;
-    clientY: number;
-  }): Promise<boolean> {
+  // 相対座標（ポインターロック中の movementX/Y）を送る（issue #36）。
+  inputMouseMove(message: { movementX: number; movementY: number }): Promise<boolean> {
     return ipcRenderer.invoke("input:mouse-move", message) as Promise<boolean>;
   },
   inputMouseButton(name: string, down: boolean): Promise<boolean> {

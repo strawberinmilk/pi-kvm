@@ -1,5 +1,5 @@
 [Unit]
-Description=pi-kvm USB HIDゴジェット構成（キーボード＋絶対座標マウス）
+Description=pi-kvm USB HIDゴジェット構成（キーボード＋相対座標マウス）
 # デーモンより先にゴジェットを構成する（systemdが順序保証する）
 Before=pi-kvm.service
 # configfsとUDCが揃っていることを待つ（dwc2 overlayのロード完了待ち）

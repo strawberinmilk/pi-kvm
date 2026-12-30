@@ -24,13 +24,13 @@
       "usages": [4, 5, 6]
     },
     {
-      "name": "mouse_abs",
+      "name": "mouse_rel",
       "type": 4,
       "payload_hex": "03e803d007ff",
       "frame_hex": "0104000603e803d007ff",
       "buttons": 3,
-      "x": 1000,
-      "y": 2000,
+      "dx": 1000,
+      "dy": 2000,
       "wheel": -1
     },
     {

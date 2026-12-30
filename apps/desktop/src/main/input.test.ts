@@ -1,6 +1,6 @@
 /**
- * 入力ロジックの単体テスト（issue #7）。
- * キー変換表・座標変換（レターボックス込み）・間引き／wheel合算を検証する。
+ * 入力ロジックの単体テスト（issue #7、相対座標化は issue #36）。
+ * キー変換表・相対移動の蓄積／間引き・wheel合算を検証する。
  */
 
 import { describe, it } from "node:test";
@@ -12,10 +12,9 @@ import {
   isModifierCode,
   MODIFIER_BITS,
   KeyboardTracker,
-  computeVideoRect,
-  clientToHid,
   MouseThrottler,
   clampInt8,
+  clampInt16,
   makeMouseFrame,
 } from "./input.js";
 
@@ -198,110 +197,41 @@ describe("KeyboardTracker: 押下状態の保持と完全状態report", () => {
 });
 
 /* ------------------------------------------------------------------ */
-/* 座標変換（レターボックス考慮）                                      */
-/* ------------------------------------------------------------------ */
-
-describe("computeVideoRect: object-fit: contain 相当の表示矩形", () => {
-  it("アスペクト比が一致していればレターボックスは0", () => {
-    const rect = computeVideoRect(640, 360, 1280, 720);
-    assert.equal(rect.containerWidth, 640);
-    assert.equal(rect.containerHeight, 360);
-    assert.equal(rect.sourceWidth, 1280);
-    assert.equal(rect.sourceHeight, 720);
-    assert.equal(rect.letterboxX, 0);
-    assert.equal(rect.letterboxY, 0);
-  });
-
-  it("横に長いコンテナでは上下にレターボックスが出る", () => {
-    // 640x360 の映像を 800x600 に入れた場合
-    const rect = computeVideoRect(800, 600, 640, 360);
-    assert.equal(rect.containerWidth, 800);
-    assert.equal(rect.containerHeight, 600);
-    assert.equal(rect.sourceWidth, 640);
-    assert.equal(rect.sourceHeight, 360);
-    assert.equal(rect.letterboxY, 75);
-    assert.equal(rect.letterboxX, 0);
-  });
-
-  it("縦に長いコンテナでは左右にレターボックスが出る", () => {
-    const rect = computeVideoRect(400, 800, 1280, 720);
-    assert.equal(rect.containerWidth, 400);
-    assert.equal(rect.containerHeight, 800);
-    assert.equal(rect.sourceWidth, 1280);
-    assert.equal(rect.sourceHeight, 720);
-    assert.equal(rect.letterboxX, 0);
-    assert.equal(rect.letterboxY, 287.5);
-  });
-});
-
-describe("clientToHid: video要素基準座標 → 0..32767", () => {
-  const rect = computeVideoRect(640, 600, 640, 360); // 上下に120pxのレターボックス
-
-  it("映像中央は32767のほぼ半分になる", () => {
-    const pos = clientToHid(rect, 320, rect.letterboxY + 180);
-    assert.equal(pos.x, 16384);
-    assert.equal(pos.y, 16384);
-  });
-
-  it("映像四隅は0と32767になる", () => {
-    assert.deepEqual(clientToHid(rect, 0, rect.letterboxY), { x: 0, y: 0 });
-    assert.deepEqual(clientToHid(rect, 640, 600), { x: 32767, y: 32767 });
-  });
-
-  it("レターボックス内の座標も映像端に丸められる", () => {
-    assert.deepEqual(clientToHid(rect, 320, 0), { x: 16384, y: 0 });
-    assert.deepEqual(clientToHid(rect, 320, 600), { x: 16384, y: 32767 });
-    assert.deepEqual(clientToHid(rect, -50, -50), { x: 0, y: 0 });
-  });
-
-  it("映像外（右・下）へのはみ出しも32767で頭打ちになる", () => {
-    assert.equal(clientToHid(rect, 1000, 1000).x, 32767);
-    assert.equal(clientToHid(rect, 1000, 1000).y, 32767);
-  });
-
-  it("映像サイズ0の矩形では安全に0を返す", () => {
-    const zero = computeVideoRect(0, 0, 1280, 720);
-    assert.deepEqual(clientToHid(zero, 100, 100), { x: 0, y: 0 });
-  });
-});
-
-/* ------------------------------------------------------------------ */
 /* MouseThrottler: 間引きとwheel合算                                    */
 /* ------------------------------------------------------------------ */
 
-describe("MouseThrottler: 移動の間引き（約125Hz・最新座標のみ）", () => {
+describe("MouseThrottler: 相対移動の間引き（約125Hz・蓄積合算）", () => {
   it("初回の移動は即時に送出される", () => {
     const clock = new FakeClock();
-    const emitted: Array<{ buttons: number; x: number; y: number; wheel: number }> = [];
+    const emitted: Array<{ buttons: number; dx: number; dy: number; wheel: number }> = [];
     const throttler = new MouseThrottler(
-      (buttons, x, y, wheel) => emitted.push({ buttons, x, y, wheel }),
+      (buttons, dx, dy, wheel) => emitted.push({ buttons, dx, dy, wheel }),
       { now: () => clock.now(), schedule: (cb, ms) => clock.schedule(cb, ms), unschedule: (id) => clock.unschedule(id) },
     );
 
     throttler.move(100, 200);
     assert.equal(emitted.length, 1);
-    assert.deepEqual(emitted[0], { buttons: 0, x: 100, y: 200, wheel: 0 });
+    assert.deepEqual(emitted[0], { buttons: 0, dx: 100, dy: 200, wheel: 0 });
     // 送出間隔を保証するため後続送出用タイマが立っている
     assert.equal(clock.pendingCount(), 1);
   });
 
-  it("8ms以内の複数回の移動は1つに間引かれ、最新座標だけが送出される", () => {
+  it("8ms以内の複数回の移動は1つに間引かれ、移動量が蓄積される", () => {
     const clock = new FakeClock();
-    const emitted: Array<{ buttons: number; x: number; y: number; wheel: number }> = [];
+    const emitted: Array<{ buttons: number; dx: number; dy: number; wheel: number }> = [];
     const throttler = new MouseThrottler(
-      (buttons, x, y, wheel) => emitted.push({ buttons, x, y, wheel }),
+      (buttons, dx, dy, wheel) => emitted.push({ buttons, dx, dy, wheel }),
       { now: () => clock.now(), schedule: (cb, ms) => clock.schedule(cb, ms), unschedule: (id) => clock.unschedule(id) },
     );
 
-    throttler.move(100, 100); // 即時送出
-    throttler.move(150, 160);
-    throttler.move(200, 220);
+    throttler.move(10, 20); // 即時送出
+    throttler.move(5, 5);
     assert.equal(emitted.length, 1); // まだ未送出
     assert.ok(clock.pendingCount() >= 1);
 
     clock.advance(8);
     assert.equal(emitted.length, 2);
-    assert.deepEqual(emitted[1], { buttons: 0, x: 200, y: 220, wheel: 0 }); // 最新のみ
+    assert.deepEqual(emitted[1], { buttons: 0, dx: 5, dy: 5, wheel: 0 }); // 蓄積分が1レポートになる
   });
 
   it("送出間隔は約8ms（125Hz）以上を維持する", () => {
@@ -325,25 +255,25 @@ describe("MouseThrottler: 移動の間引き（約125Hz・最新座標のみ）"
 
   it("flushNowで保留中の移動を即時送出し、タイマも解除される", () => {
     const clock = new FakeClock();
-    const emitted: Array<{ buttons: number; x: number; y: number; wheel: number }> = [];
+    const emitted: Array<{ buttons: number; dx: number; dy: number; wheel: number }> = [];
     const throttler = new MouseThrottler(
-      (buttons, x, y, wheel) => emitted.push({ buttons, x, y, wheel }),
+      (buttons, dx, dy, wheel) => emitted.push({ buttons, dx, dy, wheel }),
       { now: () => clock.now(), schedule: (cb, ms) => clock.schedule(cb, ms), unschedule: (id) => clock.unschedule(id) },
     );
 
     throttler.move(100, 100);
-    throttler.move(300, 300);
+    throttler.move(30, 40);
     throttler.flushNow();
     assert.equal(emitted.length, 2);
-    assert.deepEqual(emitted[1], { buttons: 0, x: 300, y: 300, wheel: 0 });
+    assert.deepEqual(emitted[1], { buttons: 0, dx: 30, dy: 40, wheel: 0 });
     assert.equal(clock.pendingCount(), 0);
   });
 
   it("setButtonsでセットしたボタンが次送出のreportに反映される", () => {
     const clock = new FakeClock();
-    const emitted: Array<{ buttons: number; x: number; y: number; wheel: number }> = [];
+    const emitted: Array<{ buttons: number; dx: number; dy: number; wheel: number }> = [];
     const throttler = new MouseThrottler(
-      (buttons, x, y, wheel) => emitted.push({ buttons, x, y, wheel }),
+      (buttons, dx, dy, wheel) => emitted.push({ buttons, dx, dy, wheel }),
       { now: () => clock.now(), schedule: (cb, ms) => clock.schedule(cb, ms), unschedule: (id) => clock.unschedule(id) },
     );
 
@@ -356,9 +286,9 @@ describe("MouseThrottler: 移動の間引き（約125Hz・最新座標のみ）"
 describe("MouseThrottler: wheelの合算とint8丸め", () => {
   it("timer待ちの間のwheelは合算され、次送出時に届く", () => {
     const clock = new FakeClock();
-    const emitted: Array<{ buttons: number; x: number; y: number; wheel: number }> = [];
+    const emitted: Array<{ buttons: number; dx: number; dy: number; wheel: number }> = [];
     const throttler = new MouseThrottler(
-      (buttons, x, y, wheel) => emitted.push({ buttons, x, y, wheel }),
+      (buttons, dx, dy, wheel) => emitted.push({ buttons, dx, dy, wheel }),
       { now: () => clock.now(), schedule: (cb, ms) => clock.schedule(cb, ms), unschedule: (id) => clock.unschedule(id) },
     );
 
@@ -375,9 +305,9 @@ describe("MouseThrottler: wheelの合算とint8丸め", () => {
 
   it("移動のみの送出ではwheelが混入しない", () => {
     const clock = new FakeClock();
-    const emitted: Array<{ buttons: number; x: number; y: number; wheel: number }> = [];
+    const emitted: Array<{ buttons: number; dx: number; dy: number; wheel: number }> = [];
     const throttler = new MouseThrottler(
-      (buttons, x, y, wheel) => emitted.push({ buttons, x, y, wheel }),
+      (buttons, dx, dy, wheel) => emitted.push({ buttons, dx, dy, wheel }),
       { now: () => clock.now(), schedule: (cb, ms) => clock.schedule(cb, ms), unschedule: (id) => clock.unschedule(id) },
     );
 
@@ -392,9 +322,9 @@ describe("MouseThrottler: wheelの合算とint8丸め", () => {
 
   it("timer待ちの間にwheelを積むと次flushで合算値が届く", () => {
     const clock = new FakeClock();
-    const emitted: Array<{ buttons: number; x: number; y: number; wheel: number }> = [];
+    const emitted: Array<{ buttons: number; dx: number; dy: number; wheel: number }> = [];
     const throttler = new MouseThrottler(
-      (buttons, x, y, wheel) => emitted.push({ buttons, x, y, wheel }),
+      (buttons, dx, dy, wheel) => emitted.push({ buttons, dx, dy, wheel }),
       { now: () => clock.now(), schedule: (cb, ms) => clock.schedule(cb, ms), unschedule: (id) => clock.unschedule(id) },
     );
 
@@ -411,9 +341,9 @@ describe("MouseThrottler: wheelの合算とint8丸め", () => {
 
   it("wheelはint8(-128..127)へ丸められて送出される", () => {
     const clock = new FakeClock();
-    const emitted: Array<{ buttons: number; x: number; y: number; wheel: number }> = [];
+    const emitted: Array<{ buttons: number; dx: number; dy: number; wheel: number }> = [];
     const throttler = new MouseThrottler(
-      (buttons, x, y, wheel) => emitted.push({ buttons, x, y, wheel }),
+      (buttons, dx, dy, wheel) => emitted.push({ buttons, dx, dy, wheel }),
       { now: () => clock.now(), schedule: (cb, ms) => clock.schedule(cb, ms), unschedule: (id) => clock.unschedule(id) },
     );
 
@@ -429,9 +359,9 @@ describe("MouseThrottler: wheelの合算とint8丸め", () => {
 
   it("負方向も-128で頭打ちになる", () => {
     const clock = new FakeClock();
-    const emitted: Array<{ buttons: number; x: number; y: number; wheel: number }> = [];
+    const emitted: Array<{ buttons: number; dx: number; dy: number; wheel: number }> = [];
     const throttler = new MouseThrottler(
-      (buttons, x, y, wheel) => emitted.push({ buttons, x, y, wheel }),
+      (buttons, dx, dy, wheel) => emitted.push({ buttons, dx, dy, wheel }),
       { now: () => clock.now(), schedule: (cb, ms) => clock.schedule(cb, ms), unschedule: (id) => clock.unschedule(id) },
     );
 
@@ -445,9 +375,9 @@ describe("MouseThrottler: wheelの合算とint8丸め", () => {
 
   it("wheelは整数に切り捨てられる", () => {
     const clock = new FakeClock();
-    const emitted: Array<{ buttons: number; x: number; y: number; wheel: number }> = [];
+    const emitted: Array<{ buttons: number; dx: number; dy: number; wheel: number }> = [];
     const throttler = new MouseThrottler(
-      (buttons, x, y, wheel) => emitted.push({ buttons, x, y, wheel }),
+      (buttons, dx, dy, wheel) => emitted.push({ buttons, dx, dy, wheel }),
       { now: () => clock.now(), schedule: (cb, ms) => clock.schedule(cb, ms), unschedule: (id) => clock.unschedule(id) },
     );
 
@@ -478,21 +408,39 @@ describe("clampInt8", () => {
 /* makeMouseFrame: フレームの往復                                       */
 /* ------------------------------------------------------------------ */
 
+describe("clampInt16", () => {
+  it("範囲内の移動量はそのまま通る", () => {
+    assert.equal(clampInt16(0), 0);
+    assert.equal(clampInt16(12345), 12345);
+    assert.equal(clampInt16(-12345), -12345);
+  });
+
+  it("i16の範囲外は-32768..32767にクランプされる", () => {
+    assert.equal(clampInt16(40000), 32767);
+    assert.equal(clampInt16(-40000), -32768);
+  });
+
+  it("小数は切り捨て（trunc）される", () => {
+    assert.equal(clampInt16(3.7), 3);
+    assert.equal(clampInt16(-3.7), -3);
+  });
+});
+
 describe("makeMouseFrame: mouse reportフレームのエンコード", () => {
-  it("ボタン・座標・wheelが往復して保持一致する", () => {
+  it("ボタン・移動量・wheelが往復して保持一致する", () => {
     const frame = makeMouseFrame(MouseButton.LEFT | MouseButton.RIGHT, 12345, 6789, -3);
     const report = decodeMousePayload(decodeFrame(frame).payload);
     assert.deepEqual(report, {
       buttons: MouseButton.LEFT | MouseButton.RIGHT,
-      x: 12345,
-      y: 6789,
+      dx: 12345,
+      dy: 6789,
       wheel: -3,
     });
   });
 
-  it("ボタン0・座標0・wheel0も表現できる", () => {
+  it("ボタン0・移動量0・wheel0も表現できる", () => {
     const frame = makeMouseFrame(0, 0, 0, 0);
     const report = decodeMousePayload(decodeFrame(frame).payload);
-    assert.deepEqual(report, { buttons: 0, x: 0, y: 0, wheel: 0 });
+    assert.deepEqual(report, { buttons: 0, dx: 0, dy: 0, wheel: 0 });
   });
 });

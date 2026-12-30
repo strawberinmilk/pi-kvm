@@ -337,9 +337,10 @@ class SetupHidTests(unittest.TestCase):
             mouse_desc = open(os.path.join(gadget_path, "functions", "hid.mouse", "report_desc"), "rb").read()
             self.assertEqual(kbd_desc[:4], b"\x05\x01\x09\x06")  # Keyboard usage
             self.assertEqual(mouse_desc[:4], b"\x05\x01\x09\x02")  # Mouse usage
-            # 修正後の記述子の長さ（kbd 31バイト / mouse 59バイト）
+            # 修正後の記述子の長さ（kbd 31バイト / mouse 60バイト）
+            # mouseはissue #36で相対座標化（Logical Min -32767の符号付きX/Y）
             self.assertEqual(len(kbd_desc), 31)
-            self.assertEqual(len(mouse_desc), 59)
+            self.assertEqual(len(mouse_desc), 60)
             # UDCバインドまで完了していること
             self.assertIn(
                 UDC_NAME,
@@ -374,7 +375,7 @@ class SetupHidTests(unittest.TestCase):
         """issue #29の再現テスト: ホスト側でboot keyboardとして扱われるには
         bInterfaceSubClass=1（Boot）が必要。start成功後、
         hid.kbd/subclass に 1 が書かれていること。
-        マウス（reportのみ・absolute）はSubClass 0 のままでよい（未設定）。"""
+        マウス（reportのみ・相対座標）はSubClass 0 のままでよい（未設定）。"""
         with tempfile.TemporaryDirectory() as root:
             udc_dir = self._make_fake_udc(root)
             configfs_root = self._make_fake_configfs(root)

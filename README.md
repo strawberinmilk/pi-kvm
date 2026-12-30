@@ -1,6 +1,6 @@
 # pi-kvm
 
-Raspberry Pi Zero 2W をUSB HID（キーボード＋絶対座標マウス）として見せかけ、
+Raspberry Pi Zero 2W をUSB HID（キーボード＋相対座標マウス）として見せかけ、
 メイン機のElectronアプリ経由で別のPC（操作対象）を遠隔操作するKVM。
 映像はメイン機のカメラ映像として取得する。
 
@@ -10,7 +10,7 @@ Raspberry Pi Zero 2W をUSB HID（キーボード＋絶対座標マウス）と�
 操作対象PC  ←──USB HID────  Raspberry Pi Zero 2W  ←──WiFi(TCP)────  メイン機
 （ターゲット）              （gadget + daemon）                     （Electronアプリ）
 キーボード入力・            pi-kvm-gadget.service                   ・アプリUI・接続管理
-絶対座標マウス入力          pi-kvm.service（daemon）                 ・トークン認証（safeStorage）
+相対座標マウス入力          pi-kvm.service（daemon）                 ・トークン認証（safeStorage）
 が列挙される                /etc/pi-kvm.conf（token, port）          ・mDNS探索 or 手入力
                 メイン機のカメラ → 操作対象の映像として表示
 ```

@@ -16,8 +16,6 @@ import { discoverHosts, type DiscoveredHost } from "./mdns";
 import {
   KeyboardTracker,
   MouseThrottler,
-  computeVideoRect,
-  clientToHid,
   makeMouseFrame,
 } from "./input";
 
@@ -99,24 +97,13 @@ function releaseAllInput(reason: string): void {
   }
 }
 
-/** 映像内クライアント座標（px）→ HID絶対座標0..32767のreportを送る。 */
-function sendMouseMove(message: {
-  containerWidth: number;
-  containerHeight: number;
-  sourceWidth: number;
-  sourceHeight: number;
-  clientX: number;
-  clientY: number;
-}): void {
+/**
+ * 相対座標（movementX/Y）を蓄積のうえ、8msサイクルで相対HID reportとして送る。
+ * 動画表示枠の計算やクライアント座標→絶対座標変換は行わない（issue #36）。
+ */
+function sendMouseMove(message: { movementX: number; movementY: number }): void {
   if (mouseThrottler === null) return;
-  const rect = computeVideoRect(
-    message.containerWidth,
-    message.containerHeight,
-    message.sourceWidth,
-    message.sourceHeight,
-  );
-  const pos = clientToHid(rect, message.clientX, message.clientY);
-  mouseThrottler.move(pos.x, pos.y);
+  mouseThrottler.move(message.movementX, message.movementY);
 }
 
 function startManager(settings: Settings): void {
@@ -228,8 +215,8 @@ app.whenReady().then(() => {
       keyboard = new KeyboardTracker((report) => {
         if (manager !== null) manager.sendHid(report);
       });
-      mouseThrottler = new MouseThrottler((buttons, x, y, wheel) => {
-        if (manager !== null) manager.sendHid(makeMouseFrame(buttons, x, y, wheel));
+      mouseThrottler = new MouseThrottler((buttons, dx, dy, wheel) => {
+        if (manager !== null) manager.sendHid(makeMouseFrame(buttons, dx, dy, wheel));
       });
       inputGrabbed = true;
       return true;
@@ -247,14 +234,7 @@ app.whenReady().then(() => {
 
   ipcMain.handle(
     "input:mouse-move",
-    (_event, message: {
-      containerWidth: number;
-      containerHeight: number;
-      sourceWidth: number;
-      sourceHeight: number;
-      clientX: number;
-      clientY: number;
-    }): boolean => {
+    (_event, message: { movementX: number; movementY: number }): boolean => {
       if (!inputGrabbed || mouseThrottler === null) return false;
       sendMouseMove(message);
       return true;
