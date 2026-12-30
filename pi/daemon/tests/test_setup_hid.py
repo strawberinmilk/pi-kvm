@@ -341,6 +341,12 @@ class SetupHidTests(unittest.TestCase):
             # mouseはissue #36で相対座標化（Logical Min -32767の符号付きX/Y）
             self.assertEqual(len(kbd_desc), 31)
             self.assertEqual(len(mouse_desc), 60)
+            # issue #40: 相対X/YのLogical Min/Maxのタグが正しいこと。
+            # 誤ったタグ（0x16=Logical Min 16bit系 等）だとOS側が
+            # 座標を符号なし扱いし、カーソルが左上へ戻り続ける。
+            # Logical Min(-32767) は 0x15+2バイト値、Logical Max(32767)
+            # は 0x25+2バイト値で宣言する（wheelは0x15/0x25+1バイト）。
+            self.assertIn(b"\x15\x01\x80\x25\xff\x7f", mouse_desc)
             # UDCバインドまで完了していること
             self.assertIn(
                 UDC_NAME,

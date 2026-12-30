@@ -199,24 +199,34 @@ export class KeyboardTracker {
   }
 }
 
+/** 相対座標マウスの移動量の上限。プロトコルは ±32767（-32768 は非使用）を要求する。 */
+export const MOUSE_MAX_MOVE = 32767;
+
 /**
  * int16（相対座標の移動量）に丸める。HID の相対マウス軸は符号付き16ビット。
- * 合算オーバーフロー防止で境界にクランプする。
+ * プロトコル制約により -32767..32767 にクランプする（-32768 は encodeMouseRel が拒否する）。
+ * NaN/Infinity は 0 に丸める（pointer lock 直後などに届く不正値による
+ * ProtocolError 送出＝ストリーム停止を防ぐため、issue #40）。
  */
 export function clampInt16(v: number): number {
   const t = Math.trunc(v);
-  return Math.min(Math.max(t, -32768), 32767);
+  if (!Number.isFinite(t)) return 0;
+  return Math.min(Math.max(t, -MOUSE_MAX_MOVE), MOUSE_MAX_MOVE);
 }
 
-/** int8 に丸める（wheel は符号付き 1 バイト）。 */
+/**
+ * int8 に丸める（wheel は符号付き 1 バイト）。
+ * NaN/Infinity は 0 に丸める（issue #40）。
+ */
 export function clampInt8(v: number): number {
   const t = Math.trunc(v);
+  if (!Number.isFinite(t)) return 0;
   return Math.min(Math.max(t, -128), 127);
 }
 
-/** 相対座標マウスの report フレームを作る。 */
+/** 相対座標マウスの report フレームを作る。移動量・wheel は境界値へクランプする。 */
 export function makeMouseFrame(buttons: number, dx: number, dy: number, wheel: number): Uint8Array {
-  return encodeMouseRel({ buttons, dx, dy, wheel: clampInt8(wheel) });
+  return encodeMouseRel({ buttons, dx: clampInt16(dx), dy: clampInt16(dy), wheel: clampInt8(wheel) });
 }
 
 /**
@@ -240,6 +250,8 @@ export class MouseThrottler {
   private static readonly DEFAULT_TIMER = 0;
 
   private buttons = 0;
+  /** 直近の flush で送出したボタン状態。移動ゼロでもボタン変化は届ける。 */
+  private lastEmittedButtons = 0;
   private pendingDx = 0;
   private pendingDy = 0;
   private pendingWheel = 0;
@@ -264,8 +276,11 @@ export class MouseThrottler {
   /**
    * マウス移動（移動量）。最初の報告は即時、以降は INTERVAL_MS 間隔で合算値を送る。
    * 待機中に呼ばれた移動量は蓄積され、次回の flush で合計値が送出される。
+   * NaN/Infinity は 0 として扱う（issue #40）。
    */
   move(dx: number, dy: number): void {
+    if (!Number.isFinite(dx)) dx = 0;
+    if (!Number.isFinite(dy)) dy = 0;
     this.pendingDx += dx;
     this.pendingDy += dy;
     this.hasPendingMove = true;
@@ -293,8 +308,9 @@ export class MouseThrottler {
     this.flushNow();
   }
 
-  /** ホイール。間引いている間合算し、次の report に載せる。 */
+  /** ホイール。間引いている間合算し、次の report に載せる。NaN/Infinity は 0。 */
   wheel(dy: number): void {
+    if (!Number.isFinite(dy)) dy = 0;
     this.pendingWheel += dy;
     // 移動待機中没有なら wheel だけでも即時送出（スクロールの遅延防止）。
     if (this.timer === null && !this.hasPendingMove) {
@@ -321,9 +337,20 @@ export class MouseThrottler {
     this.lastSentAt = t;
     const wheel = clampInt8(this.pendingWheel);
     this.pendingWheel = 0;
-    this.emit(this.buttons, clampInt16(this.pendingDx), clampInt16(this.pendingDy), wheel);
+    // 蓄積値は ±32767 へクランプして送出し、蓄積バッファは空にする（issue #40）。
+    // pointer lock 直後の巨大 movement をそのまま流すと対象PC側で
+    // キャラクター上限を超えて解釈され、カーソルが左上へ戻されることがあるため、
+    // 上限で頭打ちにする（余りは破棄。次の移動で追いつかれるため体感差は小さい）。
+    const dx = clampInt16(this.pendingDx);
+    const dy = clampInt16(this.pendingDy);
     this.pendingDx = 0;
     this.pendingDy = 0;
+    // 移動ゼロ・wheel ゼロ・ボタン無変化なら送出しない（静止時の
+    // 空 report によるカーソル挙動を避ける、issue #40）。
+    // ただしボタン状態の変化は移動ゼロでも必ず届ける。
+    if (dx === 0 && dy === 0 && wheel === 0 && this.buttons === this.lastEmittedButtons) return;
+    this.lastEmittedButtons = this.buttons;
+    this.emit(this.buttons, dx, dy, wheel);
   }
 }
 

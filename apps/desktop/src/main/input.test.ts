@@ -281,6 +281,78 @@ describe("MouseThrottler: 相対移動の間引き（約125Hz・蓄積合算）"
     throttler.move(10, 10);
     assert.equal(emitted[0].buttons, MouseButton.LEFT | MouseButton.BACK);
   });
+
+  it("大きな移動（pointer lock直後のspike）は±32767へ切り上げて送出され、余りは次サイクルへ持ち越さない", () => {
+    const clock = new FakeClock();
+    const emitted: Array<{ buttons: number; dx: number; dy: number; wheel: number }> = [];
+    const throttler = new MouseThrottler(
+      (buttons, dx, dy, wheel) => emitted.push({ buttons, dx, dy, wheel }),
+      { now: () => clock.now(), schedule: (cb, ms) => clock.schedule(cb, ms), unschedule: (id) => clock.unschedule(id) },
+    );
+
+    // 8ms超の間隔で1回だけ巨大な移動が届いた想定（spike後に入力が止まる）
+    clock.advance(100);
+    throttler.move(200000, -50000);
+    assert.equal(emitted.length, 1);
+    assert.equal(emitted[0].dx, 32767);
+    assert.equal(emitted[0].dy, -32767);
+    // 静止後は空reportを送出しない（余りのみでflushしても発火しない）
+    clock.advance(100);
+    assert.equal(emitted.length, 1, "静止時に余りだけで空reportが送出されている");
+  });
+
+  it("蓄積が±32767を大きく超えても複数サイクルで上限まで送出される", () => {
+    const clock = new FakeClock();
+    const emitted: Array<{ buttons: number; dx: number; dy: number; wheel: number }> = [];
+    const throttler = new MouseThrottler(
+      (buttons, dx, dy, wheel) => emitted.push({ buttons, dx, dy, wheel }),
+      { now: () => clock.now(), schedule: (cb, ms) => clock.schedule(cb, ms), unschedule: (id) => clock.unschedule(id) },
+    );
+
+    // 8ms間隔を跨いで各サイクルで40000pxずつ移動（pointer lock直後のspikeを想定）。
+    // 1サイクルごとの蓄積は上限32767に頭打ちされ、余りは破棄される（issue #40）。
+    // 即時送出のあとタイマが立っているため、2回目以降の move は蓄積のみで送出しない。
+    // 送出はタイマ発火（flushNow）まで待ってから3回目として数える。
+    throttler.move(40000, 0); // 即時送出: 32767（clamped）
+    clock.advance(8); // 次サイクルのタイマを発火させ、蓄積分をflush
+    throttler.move(40000, 0); // 蓄積: 40000（まだ送出しない）
+    throttler.move(40000, 0); // 蓄積: 80000（まだ送出しない）
+    clock.advance(8); // タイマ発火で flush: 32767（上限）
+    const dxs = emitted.map((e) => e.dx);
+    assert.equal(emitted.length, 2);
+    assert.ok(dxs.every((d) => d === 32767), `各reportが上限32767に丸められない: ${dxs.join(",")}`);
+    assert.ok(dxs.every((d) => d > 0), "移動方向（正）が保たれている");
+  });
+
+  it("NaN/Infinityの移動は無視され、送出・ストリーム停止が起きない", () => {
+    const clock = new FakeClock();
+    const emitted: Array<{ buttons: number; dx: number; dy: number; wheel: number }> = [];
+    const throttler = new MouseThrottler(
+      (buttons, dx, dy, wheel) => emitted.push({ buttons, dx, dy, wheel }),
+      { now: () => clock.now(), schedule: (cb, ms) => clock.schedule(cb, ms), unschedule: (id) => clock.unschedule(id) },
+    );
+
+    throttler.move(NaN, NaN);
+    throttler.move(Infinity, -Infinity);
+    clock.advance(100);
+    assert.equal(emitted.length, 0, "非数値移動で空reportが送出されている");
+  });
+
+  it("静止時（移動0・wheel0）は空reportを送出しない", () => {
+    const clock = new FakeClock();
+    const emitted: Array<{ buttons: number; dx: number; dy: number; wheel: number }> = [];
+    const throttler = new MouseThrottler(
+      (buttons, dx, dy, wheel) => emitted.push({ buttons, dx, dy, wheel }),
+      { now: () => clock.now(), schedule: (cb, ms) => clock.schedule(cb, ms), unschedule: (id) => clock.unschedule(id) },
+    );
+
+    // 移動0の報告は多次あっても何もしない（pointer lock中のからかい対策）
+    throttler.move(0, 0);
+    throttler.wheel(0);
+    throttler.flushNow();
+    clock.advance(1000);
+    assert.equal(emitted.length, 0, "静止時に空reportが送出されている");
+  });
 });
 
 describe("MouseThrottler: wheelの合算とint8丸め", () => {
@@ -311,12 +383,13 @@ describe("MouseThrottler: wheelの合算とint8丸め", () => {
       { now: () => clock.now(), schedule: (cb, ms) => clock.schedule(cb, ms), unschedule: (id) => clock.unschedule(id) },
     );
 
-    // 1ms刻みの移動でtimerを常に待機状態にしておく
-    for (let i = 0; i < 8; i++) {
+    // 1ms刻みで非ゼロ移動を続けてtimerを常に待機状態にしておく。
+    // （0移動のreportは静止時送出抑止で捨てるため、初回i=0は0で送出されない）
+    for (let i = 1; i <= 8; i++) {
       throttler.move(i, i);
       clock.advance(1);
     }
-    assert.ok(emitted.length > 1);
+    assert.ok(emitted.length >= 1);
     assert.equal(emitted.every((e) => e.wheel === 0), true);
   });
 
@@ -373,6 +446,16 @@ describe("MouseThrottler: wheelの合算とint8丸め", () => {
     assert.ok(wheels.includes(-128), `下限-128に丸められない: ${wheels.join(",")}`);
   });
 
+  it("wheelの境界値(-128/127/128/-129)と非数値を扱う（issue #40）", () => {
+    assert.equal(clampInt8(127), 127);
+    assert.equal(clampInt8(-128), -128);
+    assert.equal(clampInt8(128), 127);
+    assert.equal(clampInt8(-129), -128);
+    assert.equal(clampInt8(Infinity), 0);
+    assert.equal(clampInt8(-Infinity), 0);
+    assert.equal(clampInt8(NaN), 0);
+  });
+
   it("wheelは整数に切り捨てられる", () => {
     const clock = new FakeClock();
     const emitted: Array<{ buttons: number; dx: number; dy: number; wheel: number }> = [];
@@ -415,9 +498,19 @@ describe("clampInt16", () => {
     assert.equal(clampInt16(-12345), -12345);
   });
 
-  it("i16の範囲外は-32768..32767にクランプされる", () => {
+  it("i16の範囲外は-32767..32767にクランプされる（プロトコル制約・issue #40）", () => {
     assert.equal(clampInt16(40000), 32767);
-    assert.equal(clampInt16(-40000), -32768);
+    assert.equal(clampInt16(-40000), -32767); // -32768はencodeMouseRelが拒否するため使わない
+  });
+
+  it("境界値±32767・-32768・±32768は正しく丸められる", () => {
+    assert.equal(clampInt16(32767), 32767);
+    assert.equal(clampInt16(-32767), -32767);
+    assert.equal(clampInt16(32768), 32767);
+    assert.equal(clampInt16(-32768), -32767);
+    assert.equal(clampInt16(Infinity), 0); // 非数値は0（ストリーム停止を防ぐ・issue #40）
+    assert.equal(clampInt16(-Infinity), 0);
+    assert.equal(clampInt16(NaN), 0);
   });
 
   it("小数は切り捨て（trunc）される", () => {
@@ -440,6 +533,26 @@ describe("makeMouseFrame: mouse reportフレームのエンコード", () => {
 
   it("ボタン0・移動量0・wheel0も表現できる", () => {
     const frame = makeMouseFrame(0, 0, 0, 0);
+    const report = decodeMousePayload(decodeFrame(frame).payload);
+    assert.deepEqual(report, { buttons: 0, dx: 0, dy: 0, wheel: 0 });
+  });
+
+  it("巨大な移動量は±32767へクランプされ、符号を保ったまま往復する（issue #40）", () => {
+    const frame = makeMouseFrame(0, 1000000, -1000000, 0);
+    const report = decodeMousePayload(decodeFrame(frame).payload);
+    assert.equal(report.dx, 32767);
+    assert.equal(report.dy, -32767);
+  });
+
+  it("wheelの境界値127/-128はそのままエンコードされる", () => {
+    const frame = makeMouseFrame(0, 0, 0, 127);
+    assert.equal(decodeMousePayload(decodeFrame(frame).payload).wheel, 127);
+    const frame2 = makeMouseFrame(0, 0, 0, -128);
+    assert.equal(decodeMousePayload(decodeFrame(frame2).payload).wheel, -128);
+  });
+
+  it("NaN/Infinityは0としてエンコードされProtocolErrorにならない", () => {
+    const frame = makeMouseFrame(0, NaN, Infinity, NaN);
     const report = decodeMousePayload(decodeFrame(frame).payload);
     assert.deepEqual(report, { buttons: 0, dx: 0, dy: 0, wheel: 0 });
   });
