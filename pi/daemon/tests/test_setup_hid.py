@@ -337,9 +337,10 @@ class SetupHidTests(unittest.TestCase):
             mouse_desc = open(os.path.join(gadget_path, "functions", "hid.mouse", "report_desc"), "rb").read()
             self.assertEqual(kbd_desc[:4], b"\x05\x01\x09\x06")  # Keyboard usage
             self.assertEqual(mouse_desc[:4], b"\x05\x01\x09\x02")  # Mouse usage
-            # 修正後の記述子の長さ（kbd 35バイト / mouse 60バイト）
+            # 記述子の長さ（kbd 45バイト / mouse 60バイト）
+            # kbdはissue #46で標準ブートキーボード形式に差し替え
             # mouseはissue #36で相対座標化（Logical Min -32767の符号付きX/Y）
-            self.assertEqual(len(kbd_desc), 35)
+            self.assertEqual(len(kbd_desc), 45)
             self.assertEqual(len(mouse_desc), 60)
             # issue #43: 相対X/YのLogical Min/Maxは16ビットデータ幅の
             # 項目（タグ 0x16=Logical Minimum 2バイト / 0x26=Logical
