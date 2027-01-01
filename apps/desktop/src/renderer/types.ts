@@ -42,6 +42,9 @@ export interface PiKvmApi {
   inputMouseWheel(dy: number): Promise<boolean>;
   inputReleaseAll(): Promise<boolean>;
   onInputReleased(listener: (reason: string) => void): () => void;
+  // 実機確認用ログ（issue #59）
+  logWrite(scope: string, message: string): void;
+  getLogPath(): Promise<string>;
 }
 
 declare global {

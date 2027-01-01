@@ -6,9 +6,10 @@
  * - 設定（Piのホスト・トークン）を保存する。トークンはsafeStorageで暗号化して保存する
  * - mainプロセスでConnectionManagerを動かし、TCP接続・自動再接続・heartbeatを管理する
  * - 接続状態とUDC状態をrendererへ転送する
+ * - 操作ログをuserData/logs配下のファイルへ書き出す（issue #59）
  */
 
-import { app, BrowserWindow, ipcMain, safeStorage } from "electron";
+import { app, BrowserWindow, Menu, ipcMain, safeStorage } from "electron";
 import * as fs from "fs";
 import * as path from "path";
 import { ConnectionManager, type ConnectionStatus } from "./connection";
@@ -18,9 +19,13 @@ import {
   MouseThrottler,
   makeMouseFrame,
 } from "./input";
+import { createLogger } from "./logger";
 
 const DEFAULT_PORT = 8765;
 const SETTINGS_FILE = "settings.json";
+
+// 実機確認用ログ（issue #59）。トークン等の秘密情報は書かない。
+const logger = createLogger(() => app.getPath("userData"));
 
 interface Settings {
   host: string;
@@ -80,6 +85,16 @@ function pushStatus(status: ConnectionStatus): void {
   }
 }
 
+/** 接続状態をファイルログへ残す（秘密情報は含めない） */
+function logStatus(status: ConnectionStatus): void {
+  logger.write(
+    "connection",
+    `状態=${status.state} target=${status.target} udc=${status.udcState ?? "-"} ` +
+      `failures=${status.failures} retryInMs=${status.retryInMs}` +
+      (status.lastError !== null ? ` lastError=${status.lastError}` : ""),
+  );
+}
+
 /**
  * 全キー／全ボタンを離す（フォーカス喪失・掴み解除・切断時）。
  * rendererには理由を通知してUI側の状態（枠表示など）も解除させる。
@@ -92,6 +107,7 @@ function releaseAllInput(reason: string): void {
   keyboard = null;
   mouseThrottler = null;
   inputGrabbed = false;
+  logger.write("input", `入力解放 reason=${reason}`);
   if (mainWindow !== null && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send("input-released", reason);
   }
@@ -113,6 +129,7 @@ function startManager(settings: Settings): void {
   }
   if (settings.host === "") {
     // ホスト未設定では接続しない
+    logger.write("connection", "接続停止（ホスト未設定）");
     return;
   }
   const token = decryptToken(settings.tokenEncrypted);
@@ -127,6 +144,7 @@ function startManager(settings: Settings): void {
     if (status.state !== "connected") {
       releaseAllInput("disconnected");
     }
+    logStatus(status);
     pushStatus(status);
   };
   manager.start();
@@ -137,6 +155,8 @@ function createWindow(): void {
   const win = new BrowserWindow({
     width: 1280,
     height: 720,
+    // メニューバーは常に隠す（フルスクリーン時に表示される問題への対策、issue #59）
+    autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
@@ -151,6 +171,14 @@ function createWindow(): void {
   // （離脱キーが届かなくなった側に取り残し続けないようにする）
   win.on("blur", () => releaseAllInput("blur"));
 
+  // フルスクリーン遷移をログへ残す（issue #59）
+  win.webContents.on("enter-html-full-screen", () => {
+    logger.write("window", "フルスクリーン開始");
+  });
+  win.webContents.on("leave-html-full-screen", () => {
+    logger.write("window", "フルスクリーン終了");
+  });
+
   win.on("closed", () => {
     mainWindow = null;
     releaseAllInput("closed");
@@ -162,6 +190,9 @@ function createWindow(): void {
 }
 
 app.whenReady().then(() => {
+  // Electronのデフォルトメニューバー（File/Edit/View/Window/Help）を消す（issue #59）
+  Menu.setApplicationMenu(null);
+
   // 設定IPC
   ipcMain.handle("settings-get", () => {
     const settings = loadSettings();
@@ -211,6 +242,7 @@ app.whenReady().then(() => {
         // 掴めるのは接続中のときだけ
         return false;
       }
+      logger.write("input", "入力掴み");
       // HID reportはmanager経由でPiへ中継する。送信中は離す操作を無視する。
       keyboard = new KeyboardTracker((report) => {
         if (manager !== null) manager.sendHid(report);
@@ -270,6 +302,17 @@ app.whenReady().then(() => {
     releaseAllInput("manual");
     return true;
   });
+
+  // renderer側からログを書くIPC（issue #59）
+  ipcMain.on("log-write", (_event, scope: unknown, message: unknown) => {
+    logger.write(
+      typeof scope === "string" ? scope : "renderer",
+      typeof message === "string" ? message : String(message),
+    );
+  });
+
+  // ログファイルの場所をrendererへ返す（画面に表示して実機確認用）
+  ipcMain.handle("log-path-get", () => logger.filePath());
 
   // 接続状態の参照IPC
   ipcMain.handle("connection-status-get", (): ConnectionStatus => {
