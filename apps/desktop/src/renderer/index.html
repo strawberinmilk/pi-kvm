@@ -24,7 +24,7 @@
     /* フルスクリーン時（グラブ中）は映像を全画面表示し、アスペクト比は維持（issue #48, #53）。
      *  video要素がボックスいっぱいに広がり、object-fit: contain で黒帯を埋める。 */
     .video-box:fullscreen { width: 100vw; height: 100vh; max-width: none; max-height: none; background: #000; outline-offset: 0; display: flex; align-items: center; justify-content: center; }
-    .video-box:fullscreen .video-letterbox { width: 100%; height: 100%; min-height: 0; max-height: none; }
+    .video-box:fullscreen .video-letterbox { width: 100vw; height: 100vh; min-height: 0; max-height: none; object-fit: contain; }
     .note { color: #999; font-size: 0.85rem; margin: 4px 0 0; }
     ul.hosts { list-style: none; padding: 0; margin: 0; display: flex; gap: 8px; flex-wrap: wrap; }
     ul.hosts li { border: 1px solid #555; border-radius: 4px; padding: 6px 10px; cursor: pointer; }

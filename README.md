@@ -97,6 +97,17 @@ yarn build
 アプリのユーザーデータディレクトリの `settings.json` に保存される。
 平文では保存されない。ホストを空（`""`）にすると自動接続しない。
 
+## 実機確認用ログ（#59）
+
+Electron側のログをファイルに出力する。フルスクリーン遷移・ポインターロック・
+グラブ状態の変化・接続/切断を時刻付きで記録し、実機確認時に共有できる。
+トークン等の秘密情報は記録しない。
+
+- 保存先: `userData/logs/kvm-YYYY-MM-DD.log`（アプリの設定パネルにもパスを表示する）
+  - Windows: `%APPDATA%/kvm-desktop/logs/`
+  - macOS: `~/Library/Application Support/kvm-desktop/logs/`
+  - Linux: `~/.config/kvm-desktop/logs/`
+
 ## トラブルシューティング
 
 | 症状 | 対処 |
@@ -107,6 +118,8 @@ yarn build
 | 操作対象PCでHIDが列挙されない | Pi側で `sudo /usr/local/lib/pi-kvm/setup_hid.sh status`。`/sys/class/udc/` が空ならdwc2 overlay未有効 |
 | 接続は成功するが入力が届かない | `/dev/hidg0` / `/dev/hidg1` の存在と権限を確認。トークン不一致だとデーモンが切断する（アプリの接続状態表示を確認） |
 | 入力キーが離されずに残る | アプリのウィンドウ非アクティブ化・切断時に全入力が自動で離される設計。それでも残る場合はPiのdaemonを再起動（`sudo systemctl restart pi-kvm`） |
+| フルスクリーンでも映像が左上小表示のまま | `video-box` が `:fullscreen` 時に映像が `100vw/100vh` になるCSSが当たっているか。実機確認用ログに `enter-fullscreen` が記録されているか確認 |
+| 実機確認用ログの場所 | 設定パネルの「実機確認用ログ」表示、または `userData/logs/kvm-YYYY-MM-DD.log`（Windows: `%APPDATA%/kvm-desktop/logs/`）|
 
 ## 実機受け入れチェックリスト
 

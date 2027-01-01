@@ -22,6 +22,9 @@
  *   JS側のpreventDefaultにフォールバックする。
  * - 設定画面: Piのホスト（手入力とmDNS発見）、トークン
  * - 接続状態とUDC状態の表示（mainプロセスが管理するTCP接続の結果）
+ * - issue #59: フルスクリーン映像の全画面化（CSS側）・実機確認用ログ。
+ *   グラブ/フルスクリーン/ポインターロックの遷移と接続状態をmainプロセス経由で
+ *   ログファイル（userData/logs）へ記録する。ログはトークン等の秘密情報を載せない。
  */
 
 import React, { useEffect, useRef, useState } from "react";
@@ -92,6 +95,11 @@ function ConnectionPanel({ status }: { status: ConnectionStatus }): React.JSX.El
   );
 }
 
+/** issue #59: 実機確認用ログ。scopeは付箋（grab/fullscreen等）、messageは秘密情報を載せない。 */
+function logWrite(scope: string, message: string): void {
+  window.piKvm.logWrite(scope, message);
+}
+
 function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLabel: string }): React.JSX.Element {
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedId, setSelectedId] = useState<string>("");
@@ -107,6 +115,10 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
   // issue #54: イベントハンドラが最新値を参照できるようstateと同期するref
   const grabbedRef = useRef(false);
   const barVisibleRef = useRef(false);
+  // issue #59: 意図的な解除（入力解放ボタン等）の最中フラグ。
+  // exitFullscreen()中に飛ぶ fullscreenchange で releaseGrab() が
+  // 二重発火しないようにする（fullscreenchange側の重複処理を防ぐ）。
+  const intentionalExitRef = useRef(false);
 
   // main側でフォーカス喪失・切断などにより掴みが解除されたらUI側も戻す
   useEffect(() => {
@@ -116,6 +128,7 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
       setGrabbed(false);
       setBarVisible(false);
       accumYRef.current = 0;
+      logWrite("grab", "入力解放（main側）");
     });
     return unsubscribe;
   }, []);
@@ -213,9 +226,14 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
       // TS 5.7+ では Promise<void> を返す場合がある。catchで握りつぶす
       const result = (target as HTMLElement).requestPointerLock();
       if (result instanceof Promise) {
-        result.catch(() => {
-          // ポインターロック失敗時は後で fullscreenchange/pointerlockerror で対応
-        });
+        result
+          .then(() => {
+            logWrite("pointerlock", "ロック取得成功");
+          })
+          .catch(() => {
+            // ポインターロック失敗時は後で fullscreenchange/pointerlockerror で対応
+            logWrite("pointerlock", "ロック取得失敗（要求拒否）");
+          });
       }
     } catch {
       // 同期的に失敗した場合もそのまま（相対移動量はmovementX/Yで入る）
@@ -231,8 +249,11 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
       if (document.fullscreenElement === null) {
         await target.requestFullscreen();
       }
-      return document.fullscreenElement !== null;
+      const ok = document.fullscreenElement !== null;
+      logWrite("fullscreen", ok ? "フルスクリーン開始" : "フルスクリーン化失敗（要素不正）");
+      return ok;
     } catch {
+      logWrite("fullscreen", "フルスクリーン化失敗（要求拒否）");
       return false;
     }
   }
@@ -243,17 +264,21 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
       document.exitPointerLock();
     }
     if (document.fullscreenElement !== null) {
-      void document.exitFullscreen();
+      intentionalExitRef.current = true;
+      void document.exitFullscreen().finally(() => {
+        intentionalExitRef.current = false;
+      });
     }
   }
 
   /** 一元的にグラブを解放する（issue #54）。 fullscreenchange/pointerlockerror 検知時にも呼ぶ。 */
-  function releaseGrab(): void {
+  function releaseGrab(reason: string): void {
     grabbedRef.current = false;
     barVisibleRef.current = false;
     setGrabbed(false);
     setBarVisible(false);
     accumYRef.current = 0;
+    logWrite("grab", `グラブ解除（reason: ${reason}）`);
     void window.piKvm.inputReleaseAll();
     exitFullscreenAndLock();
   }
@@ -265,23 +290,25 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
     setGrabbed(next);
     if (next) {
       accumYRef.current = 0;
+      logWrite("grab", "グラブ開始");
       requestPointerLock();
       const fullscreenOk = await enterFullscreen();
       if (!fullscreenOk) {
         // フルスクリーン化に失敗したらグラブ自体を解除（issue #54: 不整合を防ぐ）
-        releaseGrab();
+        releaseGrab("フルスクリーン化失敗");
         return;
       }
     } else {
       barVisibleRef.current = false;
       setBarVisible(false);
       accumYRef.current = 0;
+      logWrite("grab", "グラブ解除（reason: ボタン操作）");
       exitFullscreenAndLock();
     }
   }
 
   async function onRelease(): Promise<void> {
-    releaseGrab();
+    releaseGrab("上部バー的操作");
   }
 
   // 掴んでいる間だけ、window全体からキーボード・マウス入力を吸い上げる
@@ -367,25 +394,34 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
     };
     // 外部要因（OS等）でポインターロックが外れたらグラブ自体は維持し、ロックを復旧する
     const onPointerLockChange = (): void => {
-      if (!grabbedRef.current) return; // すでに解除済みなら何もしない
-      if (document.pointerLockElement === null) {
-        requestPointerLock();
+      if (document.pointerLockElement !== null) {
+        logWrite("pointerlock", "ロック取得（イベント）");
+        return;
       }
+      if (intentionalExitRef.current) return; // 意図的な解除（issue #59）
+      logWrite("pointerlock", "ロック喪失（イベント）");
+      if (!grabbedRef.current) return; // すでに解除済みなら何もしない
+      requestPointerLock();
     };
     // issue #54: フルスクリーン解除を監視。外部で解除されたらグラブ自体を解除（不整合防止）
     const onFullscreenChange = (): void => {
-      if (!grabbedRef.current) return;
-      if (document.fullscreenElement === null) {
-        releaseGrab();
+      if (document.fullscreenElement !== null) {
+        logWrite("fullscreen", "フルスクリーン開始（イベント）");
+        return;
       }
+      logWrite("fullscreen", "フルスクリーン終了（イベント）");
+      if (intentionalExitRef.current) return; // 意図的な解除（issue #59: 二重解放防止）
+      if (!grabbedRef.current) return;
+      releaseGrab("フルスクリーン外部解除");
     };
     // issue #54: ポインターロックエラーを監視。一定時間後に再確認し、復旧しなければ解放
     const onPointerLockError = (): void => {
+      logWrite("pointerlock", "エラー（pointerlockerror）");
       if (!grabbedRef.current) return;
       // 1.5秒後にまだロックが取得できていなければグラブ解除
       setTimeout(() => {
         if (grabbedRef.current && document.pointerLockElement === null) {
-          releaseGrab();
+          releaseGrab("ポインターロック復旧失敗");
         }
       }, 1500);
     };
@@ -520,6 +556,8 @@ function SettingsPanel(): React.JSX.Element {
   const [discovered, setDiscovered] = useState<DiscoveredHost[]>([]);
   const [discoverError, setDiscoverError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  // issue #59: 実機確認用ログの保存先を画面に表示する（マネージャー記録）
+  const [logPath, setLogPath] = useState<string | null>(null);
 
   useEffect(() => {
     (async () => {
@@ -532,6 +570,10 @@ function SettingsPanel(): React.JSX.Element {
         setDiscoverError(err instanceof Error ? err.message : String(err));
       }
     })();
+    void window.piKvm
+      .getLogPath()
+      .then(setLogPath)
+      .catch(() => setLogPath(null));
   }, []);
 
   async function onDiscover(): Promise<void> {
@@ -601,6 +643,9 @@ function SettingsPanel(): React.JSX.Element {
       </button>
       {message !== null && <p>{message}</p>}
       {discoverError !== null && <p className="error">{discoverError}</p>}
+      {logPath !== null && (
+        <p className="note">実機確認用ログ: {logPath}（トークン等の秘密情報は記録しない）</p>
+      )}
     </section>
   );
 }

@@ -66,6 +66,14 @@ const api = {
       ipcRenderer.removeListener("input-released", handler);
     };
   },
+  /** renderer側のログをmain経由でファイルへ書く（issue #59）。 */
+  logWrite(scope: string, message: string): void {
+    ipcRenderer.send("log-write", scope, message);
+  },
+  /** ログファイルのパスを返す（issue #59）。 */
+  getLogPath(): Promise<string> {
+    return ipcRenderer.invoke("log-path-get") as Promise<string>;
+  },
 };
 
 contextBridge.exposeInMainWorld("piKvm", api);
