@@ -1,5 +1,5 @@
 /**
- * レンダラー（React）。issue #6、issue #7（入力掴み）、issue #36（マウス相対座標化）、issue #49（RDP風上部バー）。
+ * レンダラー（React）。issue #6、issue #7（入力掴み）、issue #36（マウス相対座標化）、issue #49（RDP風上部バー）、issue #54（フルスクリーン維持）。
  *
  * - カメラデバイス一覧からキャプチャデバイスを選びgetUserMediaで表示する
  *   （選択はlocalStorageへ保存し、次回復元する。映像はアスペクト比を保ってレターボックス表示）
@@ -10,6 +10,11 @@
  * - RDP風上部バー（issue #49）: 上方向へのマウス移動蓄積でバーを表示する。
  *   バー表示中はターゲットへ入力を流さず、入力解放・Ctrl+Alt+Del・接続状態を確認できる。
  *   下方向移動（一定量）でバーを非表示に戻す。
+ * - issue #54: フルスクリーン/ポインターロック/グラブ状態の整合性を保証する。
+ *   - grabbed/barVisible のrefを同期し、イベントハンドラで最新値を参照する
+ *   - barVisible変化でグラブセッションを再構築しない（deps=[grabbed]のみ）
+ *   - fullscreenchange/pointerlockerror を監視し、不整合時は releaseGrab() で一元的に解放
+ *   - enterFullscreen()成否で、失敗時グラブ自体を解除する
  * - 設定画面: Piのホスト（手入力とmDNS発見）、トークン
  * - 接続状態とUDC状態の表示（mainプロセスが管理するTCP接続の結果）
  */
@@ -71,10 +76,15 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
   const activeStreamRef = useRef<MediaStream | null>(null);
   // issue #49: 上方向へのマウス移動蓄積（正=下、負=上）。バー表示判定に使う
   const accumYRef = useRef(0);
+  // issue #54: イベントハンドラが最新値を参照できるようstateと同期するref
+  const grabbedRef = useRef(false);
+  const barVisibleRef = useRef(false);
 
   // main側でフォーカス喪失・切断などにより掴みが解除されたらUI側も戻す
   useEffect(() => {
     const unsubscribe = window.piKvm.onInputReleased(() => {
+      grabbedRef.current = false;
+      barVisibleRef.current = false;
       setGrabbed(false);
       setBarVisible(false);
       accumYRef.current = 0;
@@ -172,22 +182,30 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
   function requestPointerLock(): void {
     const target = videoBoxRef.current ?? document.body;
     try {
-      void target.requestPointerLock();
+      // TS 5.7+ では Promise<void> を返す場合がある。catchで握りつぶす
+      const result = (target as HTMLElement).requestPointerLock();
+      if (result instanceof Promise) {
+        result.catch(() => {
+          // ポインターロック失敗時は後で fullscreenchange/pointerlockerror で対応
+        });
+      }
     } catch {
-      // 要求できなかった場合はそのまま（相対移動量はmovementX/Yで入る）
+      // 同期的に失敗した場合もそのまま（相対移動量はmovementX/Yで入る）
     }
   }
 
-  /** 掴み始めると映像をフルスクリーン化する（issue #36, #48）。
-   *  video-box を直接フルスクリーン対象にすることで、映像が画面いっぱいにExpandされる。 */
-  async function enterFullscreen(): Promise<void> {
+  /** 掴み始めると映像をフルスクリーン化する（issue #36, #48, #54）。
+   *  video-box を直接フルスクリーン対象にすることで、映像が画面いっぱいにExpandされる。
+   *  成否を返すので、失敗時は呼び出し側で releaseGrab() できる。 */
+  async function enterFullscreen(): Promise<boolean> {
     const target = videoBoxRef.current ?? document.documentElement;
     try {
       if (document.fullscreenElement === null) {
         await target.requestFullscreen();
       }
+      return document.fullscreenElement !== null;
     } catch {
-      // フルスクリーン化できない環境はそのまま（グラブ自体は成立させる）
+      return false;
     }
   }
 
@@ -201,15 +219,33 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
     }
   }
 
+  /** 一元的にグラブを解放する（issue #54）。 fullscreenchange/pointerlockerror 検知時にも呼ぶ。 */
+  function releaseGrab(): void {
+    grabbedRef.current = false;
+    barVisibleRef.current = false;
+    setGrabbed(false);
+    setBarVisible(false);
+    accumYRef.current = 0;
+    void window.piKvm.inputReleaseAll();
+    exitFullscreenAndLock();
+  }
+
   async function onToggleGrab(): Promise<void> {
     const ok = await window.piKvm.inputGrab(!grabbed);
     const next = ok && !grabbed;
+    grabbedRef.current = next;
     setGrabbed(next);
     if (next) {
       accumYRef.current = 0;
       requestPointerLock();
-      void enterFullscreen();
+      const fullscreenOk = await enterFullscreen();
+      if (!fullscreenOk) {
+        // フルスクリーン化に失敗したらグラブ自体を解除（issue #54: 不整合を防ぐ）
+        releaseGrab();
+        return;
+      }
     } else {
+      barVisibleRef.current = false;
       setBarVisible(false);
       accumYRef.current = 0;
       exitFullscreenAndLock();
@@ -217,11 +253,7 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
   }
 
   async function onRelease(): Promise<void> {
-    await window.piKvm.inputReleaseAll();
-    exitFullscreenAndLock();
-    setBarVisible(false);
-    accumYRef.current = 0;
-    setGrabbed(false);
+    releaseGrab();
   }
 
   // 掴んでいる間だけ、window全体からキーボード・マウス入力を吸い上げる
@@ -239,12 +271,14 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
     const onPointerMove = (event: PointerEvent): void => {
       event.preventDefault();
       // issue #49: バー表示中はマウス移動をターゲットへ流さない（入力フリーズ）
-      if (barVisible) return;
+      // issue #54: barVisibleRef で最新値を参照（stateクロージャ回避）
+      if (barVisibleRef.current) return;
       // 上方向（negative movementY）を蓄積してバー表示トリガーに使う
       accumYRef.current += event.movementY;
       if (accumYRef.current <= -200) {
         // 上方向に十分な移動があった → バーを表示し、蓄積をリセット
         accumYRef.current = 0;
+        barVisibleRef.current = true;
         setBarVisible(true);
         return;
       }
@@ -258,7 +292,8 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
     const onPointerDown = (event: PointerEvent): void => {
       event.preventDefault();
       // issue #49: バー表示中はマウスボタン入力をターゲットへ流さない
-      if (barVisible) return;
+      // issue #54: barVisibleRef で最新値を参照
+      if (barVisibleRef.current) return;
       const name = BUTTON_NAMES[event.button];
       if (name !== undefined) void window.piKvm.inputMouseButton(name, true);
       // ロックが外れていたら取り直す（クリックで復旧させる）
@@ -269,14 +304,16 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
     const onPointerUp = (event: PointerEvent): void => {
       event.preventDefault();
       // issue #49: バー表示中はマウスボタン入力をターゲットへ流さない
-      if (barVisible) return;
+      // issue #54: barVisibleRef で最新値を参照
+      if (barVisibleRef.current) return;
       const name = BUTTON_NAMES[event.button];
       if (name !== undefined) void window.piKvm.inputMouseButton(name, false);
     };
     const onWheel = (event: WheelEvent): void => {
       event.preventDefault();
       // issue #49: バー表示中はホイール入力をターゲットへ流さない
-      if (barVisible) return;
+      // issue #54: barVisibleRef で最新値を参照
+      if (barVisibleRef.current) return;
       // deltaYの符号だけ送る（間引かれても合算される。下スクロールは負）
       void window.piKvm.inputMouseWheel(-Math.sign(event.deltaY));
     };
@@ -288,21 +325,41 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
         return;
       }
       // issue #49: バー表示中はキー入力をターゲットへ流さない
-      if (barVisible) return;
+      // issue #54: barVisibleRef で最新値を参照
+      if (barVisibleRef.current) return;
       event.preventDefault();
       void window.piKvm.inputKey(event.code, true);
     };
     const onKeyUp = (event: KeyboardEvent): void => {
       event.preventDefault();
       // issue #49: バー表示中はキーリリースもターゲットへ流さない
-      if (barVisible) return;
+      // issue #54: barVisibleRef で最新値を参照
+      if (barVisibleRef.current) return;
       void window.piKvm.inputKey(event.code, false);
     };
     // 外部要因（OS等）でポインターロックが外れたらグラブ自体は維持し、ロックを復旧する
     const onPointerLockChange = (): void => {
+      if (!grabbedRef.current) return; // すでに解除済みなら何もしない
       if (document.pointerLockElement === null) {
         requestPointerLock();
       }
+    };
+    // issue #54: フルスクリーン解除を監視。外部で解除されたらグラブ自体を解除（不整合防止）
+    const onFullscreenChange = (): void => {
+      if (!grabbedRef.current) return;
+      if (document.fullscreenElement === null) {
+        releaseGrab();
+      }
+    };
+    // issue #54: ポインターロックエラーを監視。一定時間後に再確認し、復旧しなければ解放
+    const onPointerLockError = (): void => {
+      if (!grabbedRef.current) return;
+      // 1.5秒後にまだロックが取得できていなければグラブ解除
+      setTimeout(() => {
+        if (grabbedRef.current && document.pointerLockElement === null) {
+          releaseGrab();
+        }
+      }, 1500);
     };
 
     document.addEventListener("pointermove", onPointerMove);
@@ -312,6 +369,8 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
     document.addEventListener("keydown", onKeyDown, true);
     document.addEventListener("keyup", onKeyUp, true);
     document.addEventListener("pointerlockchange", onPointerLockChange);
+    document.addEventListener("fullscreenchange", onFullscreenChange);
+    document.addEventListener("pointerlockerror", onPointerLockError);
 
     // Keyboard Lock APIが使える環境では、掴んでいる間ブラウザのショートカットを無効化する試行
     const nav = navigator as Navigator & {
@@ -333,6 +392,8 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
       document.removeEventListener("keydown", onKeyDown, true);
       document.removeEventListener("keyup", onKeyUp, true);
       document.removeEventListener("pointerlockchange", onPointerLockChange);
+      document.removeEventListener("fullscreenchange", onFullscreenChange);
+      document.removeEventListener("pointerlockerror", onPointerLockError);
       // 解除時はポインターロックとフルスクリーンを戻す（フェイルセーフ）
       exitFullscreenAndLock();
       if (nav.keyboard !== undefined) {
@@ -343,9 +404,10 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
         }
       }
     };
-    // barVisible を依存に含めることでバー表示中の入力ゲートを反映する
+    // issue #54: grabbedのみを依存にする。barVisible変化でセッションを再構築しない。
+    // barVisible は barVisibleRef で参照し、イベントハンドラ内で最新値を使う。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [grabbed, barVisible]);
+  }, [grabbed]);
 
   return (
     <section className="panel">
