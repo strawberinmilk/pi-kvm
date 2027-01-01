@@ -17,8 +17,9 @@
     /* 映像はアスペクト比を保ってレターボックス表示する */
     .video-box { width: 100%; max-width: 640px; background: #000; }
     .video-letterbox { display: block; width: 100%; max-height: 360px; object-fit: contain; }
-    /* 掴み中は枠表示で状態を明示し、ネイティブカーソルは隠す */
-    .video-box.grabbed { outline: 3px solid #e0552f; outline-offset: -3px; cursor: none; }
+    /* 掴み中は枠表示で状態を明示し、ネイティブカーソルは隠す。
+     * position: relative は issue #49 の top-bar absolute 配置用。 */
+    .video-box.grabbed { outline: 3px solid #e0552f; outline-offset: -3px; cursor: none; position: relative; }
     /* フルスクリーン時（グラブ中）は映像を全画面表示し、アスペクト比は維持（issue #48）。
      *  余白は黒背景（レターボックス）で埋める。 */
     .video-box:fullscreen { width: 100vw; height: 100vh; max-width: none; background: #000; outline-offset: 0; }
@@ -27,6 +28,32 @@
     ul.hosts { list-style: none; padding: 0; margin: 0; display: flex; gap: 8px; flex-wrap: wrap; }
     ul.hosts li { border: 1px solid #555; border-radius: 4px; padding: 6px 10px; cursor: pointer; }
     ul.hosts li.selected { border-color: #2a6; }
+    /* issue #49: RDP風上部バー。グラブ中かつ上方向移動蓄積で表示される */
+    .top-bar {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
+      background: rgba(0, 0, 0, 0.85);
+      border-bottom: 2px solid #e0552f;
+      z-index: 10;
+      font-size: 0.85rem;
+    }
+    .top-bar-status { color: #2a6; font-weight: bold; }
+    .top-bar-grab { color: #e0552f; font-weight: bold; }
+    .top-bar-btn {
+      background: #2a6;
+      color: #fff;
+      border: 0;
+      border-radius: 4px;
+      padding: 4px 10px;
+      cursor: pointer;
+      font-size: 0.85rem;
+    }
   </style>
 </head>
 <body>

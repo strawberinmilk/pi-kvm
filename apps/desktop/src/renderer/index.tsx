@@ -1,5 +1,5 @@
 /**
- * レンダラー（React）。issue #6、issue #7（入力掴み）、issue #36（マウス相対座標化）。
+ * レンダラー（React）。issue #6、issue #7（入力掴み）、issue #36（マウス相対座標化）、issue #49（RDP風上部バー）。
  *
  * - カメラデバイス一覧からキャプチャデバイスを選びgetUserMediaで表示する
  *   （選択はlocalStorageへ保存し、次回復元する。映像はアスペクト比を保ってレターボックス表示）
@@ -7,6 +7,9 @@
  *   キーボード・マウス入力をターゲットPiへ流し、枠表示で状態を明示する
  * - マウスはポインターロック＋相対座標（issue #36）: 掴み始めるとカーソルを固定・非表示にし、
  *   movementX/Y（感度係数倍）を相対移動量として送る。グラブ中はフルスクリーン化する
+ * - RDP風上部バー（issue #49）: 上方向へのマウス移動蓄積でバーを表示する。
+ *   バー表示中はターゲットへ入力を流さず、入力解放・Ctrl+Alt+Del・接続状態を確認できる。
+ *   下方向移動（一定量）でバーを非表示に戻す。
  * - 設定画面: Piのホスト（手入力とmDNS発見）、トークン
  * - 接続状態とUDC状態の表示（mainプロセスが管理するTCP接続の結果）
  */
@@ -56,19 +59,26 @@ function ConnectionPanel({ status }: { status: ConnectionStatus }): React.JSX.El
   );
 }
 
-function CameraPanel({ connected }: { connected: boolean }): React.JSX.Element {
+function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLabel: string }): React.JSX.Element {
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedId, setSelectedId] = useState<string>("");
   const [stream, setStream] = useState<MediaStream | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [grabbed, setGrabbed] = useState(false);
+  const [barVisible, setBarVisible] = useState(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const videoBoxRef = useRef<HTMLDivElement | null>(null);
   const activeStreamRef = useRef<MediaStream | null>(null);
+  // issue #49: 上方向へのマウス移動蓄積（正=下、負=上）。バー表示判定に使う
+  const accumYRef = useRef(0);
 
   // main側でフォーカス喪失・切断などにより掴みが解除されたらUI側も戻す
   useEffect(() => {
-    const unsubscribe = window.piKvm.onInputReleased(() => setGrabbed(false));
+    const unsubscribe = window.piKvm.onInputReleased(() => {
+      setGrabbed(false);
+      setBarVisible(false);
+      accumYRef.current = 0;
+    });
     return unsubscribe;
   }, []);
 
@@ -196,9 +206,12 @@ function CameraPanel({ connected }: { connected: boolean }): React.JSX.Element {
     const next = ok && !grabbed;
     setGrabbed(next);
     if (next) {
+      accumYRef.current = 0;
       requestPointerLock();
       void enterFullscreen();
     } else {
+      setBarVisible(false);
+      accumYRef.current = 0;
       exitFullscreenAndLock();
     }
   }
@@ -206,6 +219,8 @@ function CameraPanel({ connected }: { connected: boolean }): React.JSX.Element {
   async function onRelease(): Promise<void> {
     await window.piKvm.inputReleaseAll();
     exitFullscreenAndLock();
+    setBarVisible(false);
+    accumYRef.current = 0;
     setGrabbed(false);
   }
 
@@ -223,11 +238,27 @@ function CameraPanel({ connected }: { connected: boolean }): React.JSX.Element {
 
     const onPointerMove = (event: PointerEvent): void => {
       event.preventDefault();
+      // issue #49: バー表示中はマウス移動をターゲットへ流さない（入力フリーズ）
+      if (barVisible) return;
+      // 上方向（negative movementY）を蓄積してバー表示トリガーに使う
+      accumYRef.current += event.movementY;
+      if (accumYRef.current <= -200) {
+        // 上方向に十分な移動があった → バーを表示し、蓄積をリセット
+        accumYRef.current = 0;
+        setBarVisible(true);
+        return;
+      }
+      // 下方向に十分動いたら蓄積を0にリセット（バー非表示時のみ）
+      if (accumYRef.current > 100) {
+        accumYRef.current = 0;
+      }
       // ポインターロック中はmovementX/Yが相対移動量になる（FPSゲーム方式）
       sendRelativePointer(event.movementX, event.movementY);
     };
     const onPointerDown = (event: PointerEvent): void => {
       event.preventDefault();
+      // issue #49: バー表示中はマウスボタン入力をターゲットへ流さない
+      if (barVisible) return;
       const name = BUTTON_NAMES[event.button];
       if (name !== undefined) void window.piKvm.inputMouseButton(name, true);
       // ロックが外れていたら取り直す（クリックで復旧させる）
@@ -237,26 +268,34 @@ function CameraPanel({ connected }: { connected: boolean }): React.JSX.Element {
     };
     const onPointerUp = (event: PointerEvent): void => {
       event.preventDefault();
+      // issue #49: バー表示中はマウスボタン入力をターゲットへ流さない
+      if (barVisible) return;
       const name = BUTTON_NAMES[event.button];
       if (name !== undefined) void window.piKvm.inputMouseButton(name, false);
     };
     const onWheel = (event: WheelEvent): void => {
       event.preventDefault();
+      // issue #49: バー表示中はホイール入力をターゲットへ流さない
+      if (barVisible) return;
       // deltaYの符号だけ送る（間引かれても合算される。下スクロールは負）
       void window.piKvm.inputMouseWheel(-Math.sign(event.deltaY));
     };
     const onKeyDown = (event: KeyboardEvent): void => {
-      // 掴み解除はローカルで受ける（ターゲットへは流さない）
+      // 掴み解除はローカルで受ける（バー表示中でもターゲットへは流さない）
       if (event.ctrlKey && event.altKey && event.shiftKey && event.code === "Escape") {
         event.preventDefault();
         void onRelease();
         return;
       }
+      // issue #49: バー表示中はキー入力をターゲットへ流さない
+      if (barVisible) return;
       event.preventDefault();
       void window.piKvm.inputKey(event.code, true);
     };
     const onKeyUp = (event: KeyboardEvent): void => {
       event.preventDefault();
+      // issue #49: バー表示中はキーリリースもターゲットへ流さない
+      if (barVisible) return;
       void window.piKvm.inputKey(event.code, false);
     };
     // 外部要因（OS等）でポインターロックが外れたらグラブ自体は維持し、ロックを復旧する
@@ -304,8 +343,9 @@ function CameraPanel({ connected }: { connected: boolean }): React.JSX.Element {
         }
       }
     };
+    // barVisible を依存に含めることでバー表示中の入力ゲートを反映する
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [grabbed]);
+  }, [grabbed, barVisible]);
 
   return (
     <section className="panel">
@@ -328,6 +368,26 @@ function CameraPanel({ connected }: { connected: boolean }): React.JSX.Element {
         title={grabbed ? "掴み中（Ctrl+Alt+Shift+Escで解除）" : undefined}
       >
         <video ref={videoRef} autoPlay playsInline muted className="video-letterbox" />
+        {/* issue #49: RDP風上部バー。グラブ中に表示され、入力解放・Ctrl+Alt+Del・接続状態を確認できる */}
+        {grabbed && barVisible && (
+          <div className="top-bar">
+            <span className="top-bar-status">{statusLabel}</span>
+            <span className="top-bar-grab">グラブ中</span>
+            <button type="button" className="top-bar-btn" onClick={() => void onRelease()}>
+              入力解放
+            </button>
+            <button
+              type="button"
+              className="top-bar-btn"
+              onClick={() => void sendKeySequence(["ControlLeft", "AltLeft", "Delete"])}
+            >
+              Ctrl+Alt+Del
+            </button>
+            <button type="button" className="top-bar-btn" onClick={() => setBarVisible(false)}>
+              閉じる
+            </button>
+          </div>
+        )}
       </div>
       <div className="row">
         <button type="button" onClick={() => void onToggleGrab()} disabled={!connected}>
@@ -457,7 +517,10 @@ export function App(): React.JSX.Element {
     <main className="app">
       <h1>pi-kvm</h1>
       {status !== null && <ConnectionPanel status={status} />}
-      <CameraPanel connected={status !== null && status.state === "connected"} />
+      <CameraPanel
+        connected={status !== null && status.state === "connected"}
+        statusLabel={status !== null ? (STATE_LABELS[status.state] ?? status.state) : "未接続"}
+      />
       <SettingsPanel />
     </main>
   );
