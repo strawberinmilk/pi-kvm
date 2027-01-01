@@ -1,5 +1,5 @@
 /**
- * レンダラー（React）。issue #6、issue #7（入力掴み）、issue #36（マウス相対座標化）、issue #49（RDP風上部バー）、issue #54（フルスクリーン維持）。
+ * レンダラー（React）。issue #6、issue #7（入力掴み）、issue #36（マウス相対座標化）、issue #49（RDP風上部バー）、issue #54（フルスクリーン維持）、issue #55（Keyboard Lock API）。
  *
  * - カメラデバイス一覧からキャプチャデバイスを選びgetUserMediaで表示する
  *   （選択はlocalStorageへ保存し、次回復元する。映像はアスペクト比を保ってレターボックス表示）
@@ -15,6 +15,11 @@
  *   - barVisible変化でグラブセッションを再構築しない（deps=[grabbed]のみ）
  *   - fullscreenchange/pointerlockerror を監視し、不整合時は releaseGrab() で一元的に解放
  *   - enterFullscreen()成否で、失敗時グラブ自体を解除する
+ * - issue #55: Keyboard Lock APIでメイン機側のOSショートカット（Winキーでスタートメニュー等）を無効化。
+ *   MetaLeft/MetaRight/AltLeft/AltRight/Tab/Escapeをロックし、グラブ中にこれらのキーが
+ *   メイン機で発動するのを防ぐ。Keyboard Lock APIはChromium 110+（Electron 26+）で利用可能。
+ *   本アプリはElectron 33（Chromium 132）を使用しており対応済み。使えない環境では
+ *   JS側のpreventDefaultにフォールバックする。
  * - 設定画面: Piのホスト（手入力とmDNS発見）、トークン
  * - 接続状態とUDC状態の表示（mainプロセスが管理するTCP接続の結果）
  */
@@ -28,6 +33,29 @@ const CAMERA_STREAM_STORAGE_KEY = "pi-kvm.camera-active";
 
 /** マウス移動の感度係数（issue #36）。movementX/Y に掛けて相対移動量として送る */
 export const MOUSE_SENSITIVITY = 1;
+
+/**
+ * Keyboard Lock APIでロックするキーコード（issue #55）。
+ *
+ * メイン機側でWinキー（MetaLeft/MetaRight）を押すとスタートメニューが開き、
+ * 対象PCにも同じWinキーがHIDで届くため両方のスタートが開く問題への対応。
+ *
+ * ロック対象:
+ *   - MetaLeft / MetaRight: Winキー（メイン機のスタートメニュー発動を防ぐ）
+ *   - AltLeft / AltRight: Altキー（タスクスイッチャー等の発動を防ぐ）
+ *   - Tab: タブ切り替え（ブラウザUIの発動を防ぐ）
+ *   - Escape:  Esc（ブラウザUIの発動を防ぐ。ただしCtrl+Alt+Shift+EscはJS側で処理）
+ *
+ * Keyboard Lock APIはChromium 110+で利用可能。Electron 33（Chromium 132）では対応済み。
+ */
+export const KEYBOARD_LOCK_CODES = [
+  "MetaLeft",
+  "MetaRight",
+  "AltLeft",
+  "AltRight",
+  "Tab",
+  "Escape",
+] as const;
 
 const STATE_LABELS: Record<string, string> = {
   disconnected: "未接続",
@@ -372,15 +400,26 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
     document.addEventListener("fullscreenchange", onFullscreenChange);
     document.addEventListener("pointerlockerror", onPointerLockError);
 
-    // Keyboard Lock APIが使える環境では、掴んでいる間ブラウザのショートカットを無効化する試行
+    // Keyboard Lock APIでメイン機側のOSショートカットを無効化する（issue #55）。
+    // MetaLeft/MetaRight（Winキー）をロックしないと、グラブ中にWinキーを押すと
+    // メイン機のスタートメニューと対象PCのスタートメニューの両方が開いてしまう。
+    // Keyboard Lock APIはChromium 110+（Electron 26+）で利用可能。
+    // 本アプリはElectron 33（Chromium 132）を使用しており対応済み。
+    // 使えない環境ではtry-catchで握りつぶし、JS側のpreventDefaultにフォールバックする。
     const nav = navigator as Navigator & {
-      keyboard?: { lock(codes: string[]): void; unlock(): void };
+      keyboard?: { lock(codes: string[]): Promise<boolean>; unlock(): void };
     };
     if (nav.keyboard !== undefined) {
       try {
-        nav.keyboard.lock(["Code"]);
+        // lock()はPromise<boolean>を返す。成功/失敗にかかわらずグラブは継続する。
+        // 失敗時はJS側のkeydown preventDefaultにフォールバックする（issue #55）。
+        void nav.keyboard.lock([...KEYBOARD_LOCK_CODES]).catch(() => {
+          // Keyboard Lock取得失敗。OSショートカットがメイン機で発動する可能性があるが、
+          // グラブ自体は継続する（致命的ではない）。
+        });
       } catch {
-        // 使えない環境は無視する（Ctrl+Alt+Shift+EscはJS側で処理する）
+        // Keyboard Lock API自体が使えない環境（Electron 26未満等）。
+        // JS側のpreventDefaultで可能な範囲で対応する。
       }
     }
 
