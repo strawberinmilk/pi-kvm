@@ -168,11 +168,13 @@ function CameraPanel({ connected }: { connected: boolean }): React.JSX.Element {
     }
   }
 
-  /** 掴み始めるとフルスクリーン化する（issue #36）。 */
+  /** 掴み始めると映像をフルスクリーン化する（issue #36, #48）。
+   *  video-box を直接フルスクリーン対象にすることで、映像が画面いっぱいにExpandされる。 */
   async function enterFullscreen(): Promise<void> {
+    const target = videoBoxRef.current ?? document.documentElement;
     try {
       if (document.fullscreenElement === null) {
-        await document.documentElement.requestFullscreen();
+        await target.requestFullscreen();
       }
     } catch {
       // フルスクリーン化できない環境はそのまま（グラブ自体は成立させる）
