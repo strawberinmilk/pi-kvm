@@ -100,6 +100,54 @@ function logWrite(scope: string, message: string): void {
   window.piKvm.logWrite(scope, message);
 }
 
+// --- issue #65: フルスクリーン映像とマウス固まりの調査用ログ（計測のみ）---
+// ウィンドウサイズ・映像要素の表示/実解像度・devicePixelRatioを1行に記録する。
+// 遷移直後と数秒後を比較し、"ずっと小さい"のか"遷移直後だけ小さい"のかを特定する。
+
+interface VideoMetricsTarget {
+  clientWidth: number;
+  clientHeight: number;
+}
+
+function describeBox(box: VideoMetricsTarget | null | undefined): string {
+  if (box === null || box === undefined) return "box=null";
+  return `box=${box.clientWidth}x${box.clientHeight}`;
+}
+
+/** ウィンドウ/映像要素のメトリクスを1行に整形する。秘密情報は含めない。 */
+function buildVideoMetricsMessage(
+  windowSize: { width: number; height: number },
+  dpr: number,
+  videoBox: HTMLDivElement | null,
+  video: HTMLVideoElement | null,
+): string {
+  const boxSize = describeBox(videoBox);
+  const parentSize = describeBox(videoBox?.parentElement ?? null);
+  const videoDisp = describeBox(video);
+  const vw = video !== null ? video.videoWidth : 0;
+  const vh = video !== null ? video.videoHeight : 0;
+  return (
+    `window=${windowSize.width}x${windowSize.height} dpr=${dpr} ` +
+    `${boxSize} ${parentSize} video=${videoDisp} ` +
+    `natural=${vw}x${vh}`
+  );
+}
+
+/** リサイズ時のメトリクスを1秒間に間引いて記録する（issue #65）。 */
+const RESIZE_THROTTLE_MS = 200;
+
+/** グラブ開始直後から数秒後のメトリクスを記録する間隔（issue #65）。 */
+const GRAB_METRICS_INTERVAL_MS = 1_000;
+
+/** グラブ開始から何ms間、映像メトリクスを記録するか（issue #65）。 */
+const GRAB_METRICS_DURATION_MS = 5_000;
+
+/** レンダラーのフレーム間隔モニタ間隔（issue #65）。 */
+const FRAME_STATS_INTERVAL_MS = 1_000;
+
+/** フレーム間隔がこの値を超えたら "long frame" として記録（issue #65）。 */
+const LONG_FRAME_THRESHOLD_MS = 100;
+
 // issue #61: グラブ中にマウスを動かすと固まる問題のデバッグ用。
 // 相対移動の処理レート（1秒ごと）だけを固定キーで残す。
 // 移動量そのものは記録しない（座標・入力量の取得漏れにしないため）。
@@ -132,7 +180,14 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
   const pendingDyRef = useRef(0);
   const pendingRafRef = useRef<number | null>(null);
   // issue #61: デバッグ用統計（固定キーとレートのみ。移動量そのものは記録しない）
-  const pointerStatsRef = useRef({ events: 0, sent: 0, interval: 0 });
+  // issue #65: maxEventMs = pointermove 1回の最大処理時間、maxSendMs = IPC送信 1回の最大処理時間
+  const pointerStatsRef = useRef({
+    events: 0,
+    sent: 0,
+    interval: 0,
+    maxEventMs: 0,
+    maxSendMs: 0,
+  });
 
   // main側でフォーカス喪失・切断などにより掴みが解除されたらUI側も戻す
   useEffect(() => {
@@ -228,11 +283,16 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
     pendingDxRef.current = 0;
     pendingDyRef.current = 0;
     if (dx === 0 && dy === 0) return;
+    const t0 = performance.now();
     window.piKvm.inputMouseMoveSend({
       movementX: dx * MOUSE_SENSITIVITY,
       movementY: dy * MOUSE_SENSITIVITY,
     });
+    const elapsed = performance.now() - t0;
     pointerStatsRef.current.sent += 1;
+    if (elapsed > pointerStatsRef.current.maxSendMs) {
+      pointerStatsRef.current.maxSendMs = elapsed;
+    }
   }
 
   /** pointermoveから呼ぶ。1フレームにつき最大1回のflushに间引する（issue #61）。 */
@@ -387,9 +447,14 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
       // ポインターロック中はmovementX/Yが相対移動量になる（FPSゲーム方式）。
       // issue #61: pointermoveごとにIPCを呼ばず、rAFで合算して1回だけ送る。
       pointerStatsRef.current.events += 1;
+      const t0 = performance.now();
       pendingDxRef.current += event.movementX;
       pendingDyRef.current += event.movementY;
       schedulePointerFlush();
+      const elapsed = performance.now() - t0;
+      if (elapsed > pointerStatsRef.current.maxEventMs) {
+        pointerStatsRef.current.maxEventMs = elapsed;
+      }
     };
     const onPointerDown = (event: PointerEvent): void => {
       event.preventDefault();
@@ -451,9 +516,25 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
       requestPointerLock();
     };
     // issue #54: フルスクリーン解除を監視。外部で解除されたらグラブ自体を解除（不整合防止）
+    // --- issue #65: フルスクリーン遷移直後のウィンドウ/映像サイズを記録 ---
+    // 遷移直後すぐはレイアウト確定前の可能性があるので、300ms後に計測する。
+    let fullscreenMetricsTimer: number | null = null;
     const onFullscreenChange = (): void => {
       if (document.fullscreenElement !== null) {
         logWrite("fullscreen", "フルスクリーン開始（イベント）");
+        if (fullscreenMetricsTimer !== null) window.clearTimeout(fullscreenMetricsTimer);
+        fullscreenMetricsTimer = window.setTimeout(() => {
+          fullscreenMetricsTimer = null;
+          logWrite(
+            "video-metrics",
+            `[fullscreen] ${buildVideoMetricsMessage(
+              { width: window.innerWidth, height: window.innerHeight },
+              window.devicePixelRatio,
+              videoBoxRef.current,
+              videoRef.current,
+            )}`,
+          );
+        }, 300);
         return;
       }
       logWrite("fullscreen", "フルスクリーン終了（イベント）");
@@ -483,8 +564,87 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
     document.addEventListener("fullscreenchange", onFullscreenChange);
     document.addEventListener("pointerlockerror", onPointerLockError);
 
+    // --- issue #65: フレーム間隔モニタ（rAF） ---
+    // requestAnimationFrame を自前ループで回し、フレーム間隔を集計する。
+    // 100ms超のフレーム（long frame）の件数と最大値を記録する。
+    let frameRafId: number | null = null;
+    let frameLastTs = performance.now();
+    let frameCount = 0;
+    let frameMaxInterval = 0;
+    let frameLongFrames = 0;
+
+    function tickFrame(): void {
+      const now = performance.now();
+      const delta = now - frameLastTs;
+      frameLastTs = now;
+      frameCount += 1;
+      if (delta > frameMaxInterval) frameMaxInterval = delta;
+      if (delta > LONG_FRAME_THRESHOLD_MS) frameLongFrames += 1;
+      frameRafId = window.requestAnimationFrame(tickFrame);
+    }
+    frameRafId = window.requestAnimationFrame(tickFrame);
+
+    const frameStatsInterval = window.setInterval(() => {
+      logWrite(
+        "frame",
+        `count=${frameCount} maxMs=${frameMaxInterval.toFixed(1)} longFrames(>${LONG_FRAME_THRESHOLD_MS}ms)=${frameLongFrames}`,
+      );
+      frameCount = 0;
+      frameMaxInterval = 0;
+      frameLongFrames = 0;
+    }, FRAME_STATS_INTERVAL_MS);
+
+    // --- issue #65: video currentTime 進みチェック ---
+    // 1秒ごとに currentTime の値を記録する。進まなければ映像フレームが止まっている。
+    const videoProgressInterval = window.setInterval(() => {
+      const v = videoRef.current;
+      if (v === null || v.readyState === 0) return;
+      logWrite("video-progress", `currentTime=${v.currentTime.toFixed(2)} readyState=${v.readyState}`);
+    }, 1_000);
+
+    // --- issue #65: リサイズ時の映像メトリクス ---
+    let lastResizeLog = 0;
+    function onResize(): void {
+      const now = Date.now();
+      if (now - lastResizeLog < RESIZE_THROTTLE_MS) return;
+      lastResizeLog = now;
+      logWrite(
+        "video-metrics",
+        `[resize] ${buildVideoMetricsMessage(
+          { width: window.innerWidth, height: window.innerHeight },
+          window.devicePixelRatio,
+          videoBoxRef.current,
+          videoRef.current,
+        )}`,
+      );
+    }
+    window.addEventListener("resize", onResize);
+
+    // --- issue #65: グラブ開始直後の映像メトリクス定期記録 ---
+    // 直後1回＋5秒間、1秒ごとに計測して "遷移直後だけ小さいのかずっと小さいのか" を判定する。
+    const logGrabMetrics = (tag: string): void => {
+      logWrite(
+        "video-metrics",
+        `[${tag}] ${buildVideoMetricsMessage(
+          { width: window.innerWidth, height: window.innerHeight },
+          window.devicePixelRatio,
+          videoBoxRef.current,
+          videoRef.current,
+        )}`,
+      );
+    };
+    logGrabMetrics("grab-start");
+    const grabMetricsInterval = window.setInterval(
+      () => logGrabMetrics("grab-metrics"),
+      GRAB_METRICS_INTERVAL_MS,
+    );
+    const grabMetricsStop = window.setTimeout(() => {
+      window.clearInterval(grabMetricsInterval);
+    }, GRAB_METRICS_DURATION_MS);
+
     // issue #61: デバッグ用統計。処理レート（固定キー＋回数）だけを記録する。
     // 移動量そのものは載せない。 movementが0の区間は記録しない（ノイズ防止）。
+    // issue #65: 最大処理時間（pointermove / IPC send）も記録する。
     const statsInterval = window.setInterval(() => {
       const stats = pointerStatsRef.current;
       if (stats.events === 0 && stats.sent === 0) {
@@ -492,9 +652,14 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
         return;
       }
       stats.interval = 1;
-      logWrite("mousemove", `pointermove=${stats.events} send=${stats.sent}`);
+      logWrite(
+        "mousemove",
+        `pointermove=${stats.events} send=${stats.sent} maxEventMs=${stats.maxEventMs.toFixed(2)} maxSendMs=${stats.maxSendMs.toFixed(2)}`,
+      );
       stats.events = 0;
       stats.sent = 0;
+      stats.maxEventMs = 0;
+      stats.maxSendMs = 0;
     }, POINTER_STATS_INTERVAL_MS);
 
     // Keyboard Lock APIでメイン機側のOSショートカットを無効化する（issue #55）。
@@ -523,6 +688,13 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
     return () => {
       window.clearInterval(statsInterval);
       cancelPointerFlush();
+      window.clearInterval(frameStatsInterval);
+      if (frameRafId !== null) window.cancelAnimationFrame(frameRafId);
+      window.clearInterval(videoProgressInterval);
+      window.removeEventListener("resize", onResize);
+      window.clearInterval(grabMetricsInterval);
+      window.clearTimeout(grabMetricsStop);
+      if (fullscreenMetricsTimer !== null) window.clearTimeout(fullscreenMetricsTimer);
       document.removeEventListener("pointermove", onPointerMove);
       document.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("pointerup", onPointerUp);
@@ -720,6 +892,24 @@ export function App(): React.JSX.Element {
     const unsubscribe = window.piKvm.onStatus((next) => setStatus(next));
     window.piKvm.getStatus().then((current) => setStatus(current));
     return unsubscribe;
+  }, []);
+
+  // --- issue #65: 未処理例外・unhandledrejectionをログに残す ---
+  // メッセージだけ記録する（秘密情報は載せない）。
+  useEffect(() => {
+    const onError = (event: ErrorEvent): void => {
+      logWrite("error", `uncaught: ${event.message} @ ${event.filename ?? "?"}:${event.lineno ?? 0}`);
+    };
+    const onUnhandledRejection = (event: PromiseRejectionEvent): void => {
+      const reason = event.reason instanceof Error ? event.reason.message : String(event.reason);
+      logWrite("error", `unhandledrejection: ${reason}`);
+    };
+    window.addEventListener("error", onError);
+    window.addEventListener("unhandledrejection", onUnhandledRejection);
+    return () => {
+      window.removeEventListener("error", onError);
+      window.removeEventListener("unhandledrejection", onUnhandledRejection);
+    };
   }, []);
 
   return (
