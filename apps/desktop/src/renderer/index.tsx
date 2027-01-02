@@ -20,6 +20,18 @@
  *   メイン機で発動するのを防ぐ。Keyboard Lock APIはChromium 110+（Electron 26+）で利用可能。
  *   本アプリはElectron 33（Chromium 132）を使用しており対応済み。使えない環境では
  *   JS側のpreventDefaultにフォールバックする。
+ * - issue #63: グラブ後マウスが一瞬動いて固まる問題の修正。
+ *   原因: (a) フルスクリーン化 *前* にポインターロックを小さいvideo-box要素へ
+ *   要求しており、フルスクリーン遷移でロック要素が剥奪され pointermove が
+ *   途絶える。(b) 上方向移動蓄積 accumY がグラブ開始前の移動分やロック
+ *   再取得の前後でリセットされず、自然な操作でも -200 に達して上部バーが
+ *   暗黙に表示され、バー表示中の return により全 pointermove が握り潰され
+ *   "固まった" 見える。(c) 閉じるボタンが barVisibleRef を更新しないため
+ *   一度バーが出ると入力が戻らない。
+ *   対策: ロック対象を document.body に固定し、フルスクリーン化の *後* に
+ *   要求する。accumY はロック取得/フルスクリーン化/バー非表示時にリセットし、
+ *   移動0のpointermoveで減衰させる。バーの表示/非表示を1関数に集約し
+ *   barVisibleRef を必ず同期する。1秒統計にバー表示フラグと無動作回数を追加。
  * - 設定画面: Piのホスト（手入力とmDNS発見）、トークン
  * - 接続状態とUDC状態の表示（mainプロセスが管理するTCP接続の結果）
  * - issue #59: フルスクリーン映像の全画面化（CSS側）・実機確認用ログ。
@@ -181,13 +193,24 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
   const pendingRafRef = useRef<number | null>(null);
   // issue #61: デバッグ用統計（固定キーとレートのみ。移動量そのものは記録しない）
   // issue #65: maxEventMs = pointermove 1回の最大処理時間、maxSendMs = IPC送信 1回の最大処理時間
+  // issue #63: zeroMoves = movementX/Y が0のpointermove件数（固まりの切り分け用）
   const pointerStatsRef = useRef({
     events: 0,
     sent: 0,
     interval: 0,
     maxEventMs: 0,
     maxSendMs: 0,
+    zeroMoves: 0,
   });
+
+  /** 上部バーの表示/非表示を1元で制御し、stateとrefを必ず同期する（issue #49, #63）。
+   *  非表示へ戻すときは accumY をリセットし、前の表示中の移動分が
+   *  次回のバー表示トリガーに混ざらないようにする。 */
+  function hideTopBar(): void {
+    barVisibleRef.current = false;
+    setBarVisible(false);
+    accumYRef.current = 0;
+  }
 
   // main側でフォーカス喪失・切断などにより掴みが解除されたらUI側も戻す
   useEffect(() => {
@@ -338,12 +361,17 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
     }
   }
 
-  /** ポインターロックを要求する。使えない環境（非対応ブラウザ等）は無視する。 */
+  /** ポインターロックを要求する。使えない環境（非対応ブラウザ等）は無視する。
+   *  issue #63: ロック対象を document.body に固定する。以前は小さい
+   *  video-box（640x480）を向いていたため、フルスクリーン遷移時の
+   *  ロック剥奪で pointermove が途絶える原因になっていた。
+   *  呼び出しタイミングは「フルスクリーン化の *後* 」に限定する
+   *  （onToggleGrab 参照）。 */
   function requestPointerLock(): void {
-    const target = videoBoxRef.current ?? document.body;
+    const target = document.body;
     try {
       // TS 5.7+ では Promise<void> を返す場合がある。catchで握りつぶす
-      const result = (target as HTMLElement).requestPointerLock();
+      const result = target.requestPointerLock();
       if (result instanceof Promise) {
         result
           .then(() => {
@@ -411,13 +439,18 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
     if (next) {
       accumYRef.current = 0;
       logWrite("grab", "グラブ開始");
-      requestPointerLock();
+      // issue #63: フルスクリーン化を先に行い、その *後* にポインターロックを
+      // 要求する。以前はロック（video-box宛）→フルスクリーンの順で、
+      // フルスクリーン遷移でロック要素が剥奪され pointermove が途絶えていた。
+      // document.body 宛のロックなのでフルスクリーン要素が入れ替わっても
+      // document bodyからの伝播で取り切れる。
       const fullscreenOk = await enterFullscreen();
       if (!fullscreenOk) {
         // フルスクリーン化に失敗したらグラブ自体を解除（issue #54: 不整合を防ぐ）
         releaseGrab("フルスクリーン化失敗");
         return;
       }
+      requestPointerLock();
     } else {
       barVisibleRef.current = false;
       setBarVisible(false);
@@ -448,19 +481,6 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
       // issue #49: バー表示中はマウス移動をターゲットへ流さない（入力フリーズ）
       // issue #54: barVisibleRef で最新値を参照（stateクロージャ回避）
       if (barVisibleRef.current) return;
-      // 上方向（negative movementY）を蓄積してバー表示トリガーに使う
-      accumYRef.current += event.movementY;
-      if (accumYRef.current <= -200) {
-        // 上方向に十分な移動があった → バーを表示し、蓄積をリセット
-        accumYRef.current = 0;
-        barVisibleRef.current = true;
-        setBarVisible(true);
-        return;
-      }
-      // 下方向に十分動いたら蓄積を0にリセット（バー非表示時のみ）
-      if (accumYRef.current > 100) {
-        accumYRef.current = 0;
-      }
       // ポインターロック中はmovementX/Yが相対移動量になる（FPSゲーム方式）。
       // issue #61: pointermoveごとにIPCを呼ばず、rAFで合算して1回だけ送る。
       pointerStatsRef.current.events += 1;
@@ -471,6 +491,32 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
       const elapsed = performance.now() - t0;
       if (elapsed > pointerStatsRef.current.maxEventMs) {
         pointerStatsRef.current.maxEventMs = elapsed;
+      }
+      // --- 以下: 上部バー表示トリガー用の移動蓄積（issue #49, #63）---
+      // 移動0のpointermoveはOS/ドライバが送る心拍系的なもの。
+      // 無動作回数を数え、移動が再開したらゆっくり減衰させる（issue #63）。
+      if (event.movementX === 0 && event.movementY === 0) {
+        pointerStatsRef.current.zeroMoves += 1;
+        return;
+      }
+      if (event.movementY >= 0 && accumYRef.current < 0) {
+        // 下方向への移動で上方向の蓄積を減衰させる（ drift 抑制）
+        accumYRef.current = Math.min(0, accumYRef.current + Math.abs(event.movementY));
+      } else {
+        // 上方向（negative movementY）を蓄積してバー表示トリガーに使う
+        accumYRef.current += event.movementY;
+      }
+      if (accumYRef.current <= -200) {
+        // 上方向に十分な移動があった → バーを表示（蓄積は hideTopBar でリセット）
+        barVisibleRef.current = true;
+        setBarVisible(true);
+        accumYRef.current = 0;
+        logWrite("pointer", "バー表示（上方向蓄積 -200 到達）");
+        return;
+      }
+      // 下方向に十分動いたら蓄積を0にリセット（バー非表示時のみ）
+      if (accumYRef.current > 100) {
+        accumYRef.current = 0;
       }
     };
     const onPointerDown = (event: PointerEvent): void => {
@@ -524,6 +570,10 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
     // 外部要因（OS等）でポインターロックが外れたらグラブ自体は維持し、ロックを復旧する
     const onPointerLockChange = (): void => {
       if (document.pointerLockElement !== null) {
+        // issue #63: ロック（再）取得時はバー表示用の蓄積をリセットする。
+        // ロック前後のmovementY系列が別物になるため、残存driftが
+        // 次のバー表示トリガーを誤発火させるのを防ぐ。
+        accumYRef.current = 0;
         logWrite("pointerlock", "ロック取得（イベント）");
         return;
       }
@@ -662,6 +712,9 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
     // issue #61: デバッグ用統計。処理レート（固定キー＋回数）だけを記録する。
     // 移動量そのものは載せない。 movementが0の区間は記録しない（ノイズ防止）。
     // issue #65: 最大処理時間（pointermove / IPC send）も記録する。
+    // issue #63: zeroMoves（movement0の件数）とバー表示フラグを追加。
+    //   bar=true のまま pointermove=0 なら "バーが暗黙表示で塞がっている" 状態を
+    //   ログから即時判別できるようにする。
     const statsInterval = window.setInterval(() => {
       const stats = pointerStatsRef.current;
       if (stats.events === 0 && stats.sent === 0) {
@@ -671,12 +724,13 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
       stats.interval = 1;
       logWrite(
         "mousemove",
-        `pointermove=${stats.events} send=${stats.sent} maxEventMs=${stats.maxEventMs.toFixed(2)} maxSendMs=${stats.maxSendMs.toFixed(2)}`,
+        `pointermove=${stats.events} send=${stats.sent} zero=${stats.zeroMoves} bar=${barVisibleRef.current ? 1 : 0} maxEventMs=${stats.maxEventMs.toFixed(2)} maxSendMs=${stats.maxSendMs.toFixed(2)}`,
       );
       stats.events = 0;
       stats.sent = 0;
       stats.maxEventMs = 0;
       stats.maxSendMs = 0;
+      stats.zeroMoves = 0;
     }, POINTER_STATS_INTERVAL_MS);
 
     // Keyboard Lock APIでメイン機側のOSショートカットを無効化する（issue #55）。
@@ -772,7 +826,11 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
             >
               Ctrl+Alt+Del
             </button>
-            <button type="button" className="top-bar-btn" onClick={() => setBarVisible(false)}>
+            <button
+              type="button"
+              className="top-bar-btn"
+              onClick={() => hideTopBar()}
+            >
               閉じる
             </button>
           </div>
