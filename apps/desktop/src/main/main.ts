@@ -20,6 +20,12 @@ import {
   makeMouseFrame,
 } from "./input";
 import { createLogger } from "./logger";
+import {
+  LAG_INTERVAL_MS,
+  LAG_REPORT_INTERVAL,
+  createLagMonitor,
+  formatUnhandledError,
+} from "./diagnostics";
 
 const DEFAULT_PORT = 8765;
 const SETTINGS_FILE = "settings.json";
@@ -78,6 +84,31 @@ let mainWindow: BrowserWindow | null = null;
 let keyboard: KeyboardTracker | null = null;
 let mouseThrottler: MouseThrottler | null = null;
 let inputGrabbed = false;
+
+/**
+ * イベントループ遅延の計測（issue #65）。
+ *
+ * 1秒間隔のsetIntervalでActualと経過時間のずれを集計し、
+ * 遅延が増えているかを一定tickごと（遅延行は100ms超のみ）に
+ * ログへ流す。書き込み自体は間引きされるので、計測が原因の
+ * 固まりにならない。
+ */
+const lagMonitor = createLagMonitor({
+  intervalMs: LAG_INTERVAL_MS,
+  reportInterval: LAG_REPORT_INTERVAL,
+  now: () => performance.now(),
+  record: (message) => logger.write("lag", message),
+});
+
+// 未処理の例外・Promises拒否をそのまま流さない（issue #65）。
+// ログに残して原因を特定できるようにし、未処理rejectionは従来どおり
+// 握り潰さずエラーとして扱い、uncaughtExceptionはログ後に終了する。
+process.on("uncaughtException", (error) => {
+  logger.write("error", `uncaughtException: ${formatUnhandledError(error)}`);
+});
+process.on("unhandledRejection", (reason) => {
+  logger.write("error", `unhandledRejection: ${formatUnhandledError(reason)}`);
+});
 
 function pushStatus(status: ConnectionStatus): void {
   if (mainWindow !== null && !mainWindow.isDestroyed()) {
@@ -342,6 +373,9 @@ app.whenReady().then(() => {
   // 起動時に保存済み設定で接続を開始する
   startManager(loadSettings());
 
+  // イベントループ遅延の計測（issue #65）
+  lagMonitor.start();
+
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) {
       createWindow();
@@ -354,6 +388,7 @@ app.on("window-all-closed", () => {
     manager.stop();
     manager = null;
   }
+  lagMonitor.stop();
   if (process.platform !== "darwin") {
     app.quit();
   }

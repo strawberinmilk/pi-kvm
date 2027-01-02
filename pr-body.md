@@ -1,57 +1,60 @@
-# フルスクリーン映像の全画面表示・メニューバー非表示・実機確認用ファイルログ
+# 調査用: フルスクリーン映像とマウス固まりの詳細ログを追加する
 
-Closes #59
+Closes #65
 
 ## 概要
 
-#53/#54/#55 反映後の実機確認で残っていた Electron 側の問題を対応した。
+#63（固まる）と #64（映像拡大）の修正に先立ち、原因を特定できる詳細ログを追加する。
+**修正はせず、計測だけを追加する。**
 
-- フルスクリーン化してもキャプチャ映像が画面左上のウィンドウサイズのまま小表示される（#53 残問題）
-- フルスクリーン時も Electron メニューバー（File/Edit/View/Window/Help）が表示される
-- 操作ボタン（入力解放 / Ctrl+Alt+Del / 閉じる）が映像の下に通常レイアウトのまま表示され、画面が押し下げられる
-- マウス操作でフルスクリーン / ポインターロックが落ち、状態が不整合になる
-- （追加要望）Electron 側のイベントをファイルログに残し、実機確認時に共有できるようにする
+- フルスクリーン映像まわりの状態（ウィンドウサイズ・表示サイズ・実解像度・devicePixelRatio）を記録
+- マウス固まりまわりの処理時間（pointermove 受信〜送信の IPC 往復）を集計して記録
+- レンダラーのフレーム間隔・イベントループ遅延・映像フレームの進み方という「止まり方」の指標を記録
+- 未処理例外 / unhandledRejection をログに残す
 
 ## 実装内容
 
-### 1. フルスクリーン映像の全画面表示
+### 1. メインプロセス側（`diagnostics.ts` 新規追加）
 
-`.video-box:fullscreen` と `.video-letterbox`（映像要素）の CSS を追加。
-フルスクリーン時は映像ボックスが `100vw × 100vh`・黒背景・flex 中央配置になり、
-映像は `object-fit: contain` でアスペクト比を維持したまま画面いっぱいに表示される。
+- `createLagMonitor()`: `setInterval` の発射間隔を `performance.now()` と比較して
+  イベントループ遅延を集計。10 秒ごとに「件数 / 平均 / 最大 / しきい値超件数」を
+  スコープ `lag` で 1 行記録（間引き）
+- `formatUnhandledError()`: エラーオブジェクトを `name: message` に整形
+- `main.ts` で `process.on("uncaughtException")` / `process.on("unhandledRejection")` を
+  登録し、握り潰さず `error` スコープで記録（uncaughtException は記録後に終了）
+- lag モニタは `app.whenReady()` で起動し、`window-all-closed` で停止
 
-### 2. メニューバー非表示
+### 2. レンダラー側（`renderer/index.tsx`）
 
-`BrowserWindow` に `autoHideMenuBar: true` を指定し、あわせて
-`Menu.setApplicationMenu(null)` でアプリメニュー自体を無効化した。
+映像まわり（スコープ `video-metrics` / `grab-metrics`）:
 
-### 3. 操作ボタンのオーバーレイ化
+- 記録する値: ウィンドウサイズ（innerWidth/Height・outerWidth/Height）、
+  ウィンドウ screenX/Y、映像要素の表示サイズ（clientWidth/Height、CSS 上）、
+  映像の実解像度（videoWidth/videoHeight）、親コンテナのサイズ、devicePixelRatio
+- 記録タイミング: リサイズ時（200ms スロットル）、フルスクリーン遷移時（300ms 遅延）、
+  グラブ開始直後とその後 1 秒おき（5 秒間 → 遷移直後だけ小さいのかずっと小さいのか判別可能）
 
-`.top-bar` を `position: absolute` に変更。グラブ中（`.video-box.grabbed` は
-`position: relative`）は映像の上部バーとして重畳表示され、通常レイアウトを押し下げない。
-バーはマウスを上方向 200px 分動かすと表示され、100px 下方向へ戻すと自動的に非表示になる。
+マウス固まりまわり:
 
-### 4. フルスクリーン × ポインターロックの状態整合
+- pointermove 受信から送信完了までの時間を計測し、**1 秒ごとに集計**
+  （件数 / 最大処理時間 / 最大 IPC 送信時間）をスコープ `mousemove` で記録
+- `requestAnimationFrame` のフレーム間隔を集計。100ms 超の長いフレームは即時記録、
+  1 秒ごとの集計（最大フレーム間隔 / 平均 / フレーム数）もスコープ `frame` で記録
+- 映像フレームの進み: 1 秒ごとに `currentTime` / `readyState` をスコープ
+  `video-progress` で記録し、受信・描画が止まっていなかったか判別可能
+- window 単位の `error` / `unhandledrejection` ハンドラをスコープ `error` で記録
 
-- `intentionalExitRef` により、意図的なフルスクリーン解除と外部解除（Esc 等）を区別し、二重解放を防止
-- `enterFullscreen()` が失敗した場合 `releaseGrab("フルスクリーン化失敗")` でグラブを安全に解除
-- ポインターロック喪失を監視し、自動再取得。1.5 秒後に復旧しなければ `releaseGrab("ポインターロック復旧失敗")`
-- `pointerdown` ごとにロック消失を検知して再取得
+### 3. 固まり防止の設計
 
-### 5. 実機確認用ファイルロガー（マネージャー追加要望）
-
-`apps/desktop/src/main/logger.ts` を新規追加。
-
-- 保存先: `userData/logs/kvm-YYYY-MM-DD.log`（JST 日付、1 行 1 イベント）
-- 記録内容: フルスクリーン遷移・ポインターロック・グラブ状態の変化・接続/切断を時刻付きで記録
-- IPC `log-write` / `log-path-get` によりレンダラー側イベントも記録
-- サニタイズ: 制御文字除去・1 行 4000 字切り出し（トークン等の秘密情報は出さない）
-- 書き込みエラーは握り潰してメインプロセスを止めない
-- ログ保存先は設定パネルと README（OS 別パス一覧）に表示
+- 集計 + 間引き（1 秒 / 10 秒バッチ）で書き込み回数を抑える
+- 既存 IPC `log-write` 経由で `userData/logs/kvm-YYYY-MM-DD.log` に追記
+  （ロガー側で非同期書き込み・サニタイズ済み）
+- 記録するキーの内容やトークン等の秘密情報は含めない（サイズ・時間・カウンタのみ）
 
 ## テスト
 
-- `logger.test.ts` 新規追加（サニタイズ・日付・パス・空行スキップの 4 ケース）
+- `diagnostics.test.ts` 新規追加（LagAggregator の集計 / しきい値判定、
+  formatLagReport、createLagMonitor の fake timer 動作、formatUnhandledError）
 
 ## テストゲート
 
@@ -61,28 +64,25 @@ docker compose run --rm gate
 
 **結果**: ✅ 成功
 
-- TypeScript 型チェック・テスト・ビルド: desktop 65/65 テスト（11 スイート）パス
+- TypeScript 型チェック・テスト・ビルド: desktop 75/75 テスト（15 スイート、diagnostics 含む）パス
 - シェル構文チェック（shellcheck）: パス
 - Python テスト: 90 tests OK
 
 ## 変更ファイル
 
-- `apps/desktop/src/main/logger.ts` — 実機確認用ファイルロガー（新規）
-- `apps/desktop/src/main/logger.test.ts` — ロガーのテスト（新規）
-- `apps/desktop/src/main/main.ts` — ロガー統合・メニューバー非表示・IPC 追加
-- `apps/desktop/src/main/preload.ts` — `logWrite` / `getLogPath` 公開
-- `apps/desktop/src/renderer/index.tsx` — フルスクリーン/ポインターロック状態整合・ログ記録・ログパス表示
-- `apps/desktop/src/renderer/index.html` — フルスクリーン CSS
-- `apps/desktop/src/renderer/types.ts` — API 型拡張
-- `apps/desktop/package.json` — バージョン更新
-- `README.md` — ログ保存先とトラブルシューティング追記
+- `apps/desktop/src/main/diagnostics.ts` — イベントループ遅延モニタ（新規）
+- `apps/desktop/src/main/diagnostics.test.ts` — モニタのテスト（新規）
+- `apps/desktop/src/main/main.ts` — lag モニタ起動/停止・未処理例外ハンドラ追加
+- `apps/desktop/src/renderer/index.tsx` — 映像メトリクス / マウス集計 / フレーム統計 / 映像進捗の記録
+- `apps/desktop/package.json` — テストスクリプトに diagnostics.test.js 追加
 
 ## 実機確認チェックリスト
 
-- [ ] グラブ時にフルスクリーン化され、映像がアスペクト比維持のまま全画面表示される
-- [ ] フルスクリーン時にメニューバーが消えている
-- [ ] 操作ボタンが映像上部のオーバーレイバーとして表示され、レイアウトを押し下げない
-- [ ] マウス操作中もフルスクリーンとポインターロックが維持される
-- [ ] 解除/再グラブ後に状態が不整合にならない
-- [ ] ウィンドウ表示に戻したときレイアウトが崩れない
-- [ ] `userData/logs/` にイベントが時刻付きで記録され、画面（設定パネル）と README に場所が記載されている
+- [ ] `userData/logs/kvm-YYYY-MM-DD.log` にスコープ `video-metrics` /
+      `grab-metrics` / `mousemove` / `frame` / `video-progress` / `lag` / `error`
+      の行が記録される
+- [ ] フルスクリーン遷移前後で映像の表示サイズと実解像度の記録を比較できる
+- [ ] マウス操作中に `mousemove` の 1 秒集計（件数・最大処理時間）が流れる
+- [ ] 固まり時に `lag`（イベントループ遅延）と `video-progress`（currentTime の進み）で
+      原因側（レンダラー / メイン / 映像受信）を切り分けられる
+- [ ] ログ追加自体が動作を遅くしない（固まり引入りのログにならない）

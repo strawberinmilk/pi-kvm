@@ -7,7 +7,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json && esbuild src/renderer/index.tsx --bundle --outfile=dist/renderer.js --platform=browser --define:NODE_ENV=\"production\" && cp src/renderer/index.html dist/renderer.html",
-    "test": "tsc && node --test dist/main/connection.test.js dist/main/mdns.test.js dist/main/input.test.js dist/main/logger.test.js"
+    "test": "tsc && node --test dist/main/connection.test.js dist/main/mdns.test.js dist/main/input.test.js dist/main/logger.test.js dist/main/diagnostics.test.js"
   },
   "dependencies": {
     "@pi-kvm/protocol": "^0.0.1",
