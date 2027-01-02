@@ -100,6 +100,11 @@ function logWrite(scope: string, message: string): void {
   window.piKvm.logWrite(scope, message);
 }
 
+// issue #61: グラブ中にマウスを動かすと固まる問題のデバッグ用。
+// 相対移動の処理レート（1秒ごと）だけを固定キーで残す。
+// 移動量そのものは記録しない（座標・入力量の取得漏れにしないため）。
+const POINTER_STATS_INTERVAL_MS = 1_000;
+
 function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLabel: string }): React.JSX.Element {
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedId, setSelectedId] = useState<string>("");
@@ -119,6 +124,15 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
   // exitFullscreen()中に飛ぶ fullscreenchange で releaseGrab() が
   // 二重発火しないようにする（fullscreenchange側の重複処理を防ぐ）。
   const intentionalExitRef = useRef(false);
+  // issue #61: pointermove → rAF合算（coalesce）用バッファ。
+  // DOMのpointermoveごとにIPCを呼ぶと、高レートなマウス移動で
+  // IPCラウンドトリップが堆積してレンダラーが固まる（固まる再現条件）。
+  // 1フレーム分の移動量だけ蓄積し、rAFで1回だけfire-and-forget送信する。
+  const pendingDxRef = useRef(0);
+  const pendingDyRef = useRef(0);
+  const pendingRafRef = useRef<number | null>(null);
+  // issue #61: デバッグ用統計（固定キーとレートのみ。移動量そのものは記録しない）
+  const pointerStatsRef = useRef({ events: 0, sent: 0, interval: 0 });
 
   // main側でフォーカス喪失・切断などにより掴みが解除されたらUI側も戻す
   useEffect(() => {
@@ -128,6 +142,7 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
       setGrabbed(false);
       setBarVisible(false);
       accumYRef.current = 0;
+      cancelPointerFlush();
       logWrite("grab", "入力解放（main側）");
     });
     return unsubscribe;
@@ -201,12 +216,39 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
     }
   }
 
-  /** 相対移動量（movementX/Y）を感度係数倍して送る。絶対座標は載せない（issue #36）。 */
-  function sendRelativePointer(movementX: number, movementY: number): void {
-    void window.piKvm.inputMouseMove({
-      movementX: movementX * MOUSE_SENSITIVITY,
-      movementY: movementY * MOUSE_SENSITIVITY,
+  /**
+   * rAFで蓄積した相対移動量を1回だけfire-and-forget送信する（issue #61）。
+   * ipcRenderer.send はPromiseを返さないため、高レートなpointermoveでも
+   * IPCラウンドトリップが堆積しない。main側で MouseThrottler（8ms周期）に合算される。
+   */
+  function flushPointerMoves(): void {
+    pendingRafRef.current = null;
+    const dx = pendingDxRef.current;
+    const dy = pendingDyRef.current;
+    pendingDxRef.current = 0;
+    pendingDyRef.current = 0;
+    if (dx === 0 && dy === 0) return;
+    window.piKvm.inputMouseMoveSend({
+      movementX: dx * MOUSE_SENSITIVITY,
+      movementY: dy * MOUSE_SENSITIVITY,
     });
+    pointerStatsRef.current.sent += 1;
+  }
+
+  /** pointermoveから呼ぶ。1フレームにつき最大1回のflushに间引する（issue #61）。 */
+  function schedulePointerFlush(): void {
+    if (pendingRafRef.current !== null) return;
+    pendingRafRef.current = window.requestAnimationFrame(flushPointerMoves);
+  }
+
+  /** 蓄積中の移動量とrAFを破棄する。グラブ解除時などに表示を戻す時に呼ぶ（issue #61）。 */
+  function cancelPointerFlush(): void {
+    if (pendingRafRef.current !== null) {
+      window.cancelAnimationFrame(pendingRafRef.current);
+      pendingRafRef.current = null;
+    }
+    pendingDxRef.current = 0;
+    pendingDyRef.current = 0;
   }
 
   /** 特殊キー（Ctrl+Alt+Del、Winキー等）をpush→releaseで送る。 */
@@ -278,6 +320,7 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
     setGrabbed(false);
     setBarVisible(false);
     accumYRef.current = 0;
+    cancelPointerFlush();
     logWrite("grab", `グラブ解除（reason: ${reason}）`);
     void window.piKvm.inputReleaseAll();
     exitFullscreenAndLock();
@@ -341,8 +384,12 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
       if (accumYRef.current > 100) {
         accumYRef.current = 0;
       }
-      // ポインターロック中はmovementX/Yが相対移動量になる（FPSゲーム方式）
-      sendRelativePointer(event.movementX, event.movementY);
+      // ポインターロック中はmovementX/Yが相対移動量になる（FPSゲーム方式）。
+      // issue #61: pointermoveごとにIPCを呼ばず、rAFで合算して1回だけ送る。
+      pointerStatsRef.current.events += 1;
+      pendingDxRef.current += event.movementX;
+      pendingDyRef.current += event.movementY;
+      schedulePointerFlush();
     };
     const onPointerDown = (event: PointerEvent): void => {
       event.preventDefault();
@@ -436,6 +483,20 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
     document.addEventListener("fullscreenchange", onFullscreenChange);
     document.addEventListener("pointerlockerror", onPointerLockError);
 
+    // issue #61: デバッグ用統計。処理レート（固定キー＋回数）だけを記録する。
+    // 移動量そのものは載せない。 movementが0の区間は記録しない（ノイズ防止）。
+    const statsInterval = window.setInterval(() => {
+      const stats = pointerStatsRef.current;
+      if (stats.events === 0 && stats.sent === 0) {
+        stats.interval = 0;
+        return;
+      }
+      stats.interval = 1;
+      logWrite("mousemove", `pointermove=${stats.events} send=${stats.sent}`);
+      stats.events = 0;
+      stats.sent = 0;
+    }, POINTER_STATS_INTERVAL_MS);
+
     // Keyboard Lock APIでメイン機側のOSショートカットを無効化する（issue #55）。
     // MetaLeft/MetaRight（Winキー）をロックしないと、グラブ中にWinキーを押すと
     // メイン機のスタートメニューと対象PCのスタートメニューの両方が開いてしまう。
@@ -460,6 +521,8 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
     }
 
     return () => {
+      window.clearInterval(statsInterval);
+      cancelPointerFlush();
       document.removeEventListener("pointermove", onPointerMove);
       document.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("pointerup", onPointerUp);

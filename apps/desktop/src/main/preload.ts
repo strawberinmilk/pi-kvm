@@ -49,6 +49,11 @@ const api = {
   inputMouseMove(message: { movementX: number; movementY: number }): Promise<boolean> {
     return ipcRenderer.invoke("input:mouse-move", message) as Promise<boolean>;
   },
+  // 相対座標の fire-and-forget 版（issue #61）。
+  // Promiseの返却を待たないため、マウス移動ごとのIPCラウンドトリップが堆積しない。
+  inputMouseMoveSend(message: { movementX: number; movementY: number }): void {
+    ipcRenderer.send("input:mouse-move-send", message);
+  },
   inputMouseButton(name: string, down: boolean): Promise<boolean> {
     return ipcRenderer.invoke("input:mouse-button", name, down) as Promise<boolean>;
   },
