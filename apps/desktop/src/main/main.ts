@@ -273,6 +273,15 @@ app.whenReady().then(() => {
     },
   );
 
+  // 相対移動の fire-and-forget 版（issue #61）。
+  // invoke（Promiseベースのラウンドトリップ）をマウス移動ごとに呼ぶと、
+  // DOMのポインターイベント量だけIPCが flood してレンダラーが固まる原因になる。
+  // send は返却なしで、合算は renderer 側の rAF + MouseThrottler の 8ms に一本化する。
+  ipcMain.on("input:mouse-move-send", (_event, message: { movementX: number; movementY: number }) => {
+    if (!inputGrabbed || mouseThrottler === null) return;
+    sendMouseMove(message);
+  });
+
   // マウスボタン。nameは"left"|"right"|"middle"|"back"|"forward"|"all"
   ipcMain.handle("input:mouse-button", (_event, name: string, down: boolean): boolean => {
     if (!inputGrabbed || mouseThrottler === null) return false;

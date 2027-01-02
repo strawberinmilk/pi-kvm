@@ -38,6 +38,9 @@ export interface PiKvmApi {
   inputKey(code: string, down: boolean): Promise<boolean>;
   // 相対座標（ポインターロック中の movementX/Y）を送る（issue #36）。
   inputMouseMove(message: { movementX: number; movementY: number }): Promise<boolean>;
+  // 相対座標の fire-and-forget 版（issue #61）。
+  // rAF合算後に使い、イベントごとのIPCラウンドトリップを防ぐ。
+  inputMouseMoveSend(message: { movementX: number; movementY: number }): void;
   inputMouseButton(name: string, down: boolean): Promise<boolean>;
   inputMouseWheel(dy: number): Promise<boolean>;
   inputReleaseAll(): Promise<boolean>;

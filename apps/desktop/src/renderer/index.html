@@ -22,8 +22,10 @@
      * position: relative は issue #49 の top-bar absolute 配置用。 */
     .video-box.grabbed { outline: 3px solid #e0552f; outline-offset: -3px; cursor: none; position: relative; }
     /* フルスクリーン時（グラブ中）は映像を全画面表示し、アスペクト比は維持（issue #48, #53）。
-     *  video要素がボックスいっぱいに広がり、object-fit: contain で黒帯を埋める。 */
-    .video-box:fullscreen { width: 100vw; height: 100vh; max-width: none; max-height: none; background: #000; outline-offset: 0; display: flex; align-items: center; justify-content: center; }
+     *  video要素がボックスいっぱいに広がり、object-fit: contain で黒帯を埋める。
+     *  issue #61: position: fixed で main / .video-box の padding・max-width 制約を回避し、
+     *  画面いっぱいに拡大されるようにする。 */
+    .video-box:fullscreen { width: 100vw; height: 100vh; max-width: none; max-height: none; background: #000; outline-offset: 0; display: flex; align-items: center; justify-content: center; position: fixed; inset: 0; margin: 0; z-index: 9999; }
     .video-box:fullscreen .video-letterbox { width: 100vw; height: 100vh; min-height: 0; max-height: none; object-fit: contain; }
     .note { color: #999; font-size: 0.85rem; margin: 4px 0 0; }
     ul.hosts { list-style: none; padding: 0; margin: 0; display: flex; gap: 8px; flex-wrap: wrap; }
