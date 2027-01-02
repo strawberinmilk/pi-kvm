@@ -1,60 +1,81 @@
-# 調査用: フルスクリーン映像とマウス固まりの詳細ログを追加する
-
-Closes #65
+Closes #63
 
 ## 概要
 
-#63（固まる）と #64（映像拡大）の修正に先立ち、原因を特定できる詳細ログを追加する。
-**修正はせず、計測だけを追加する。**
+実機での確認（#63 のログ、および #65 で追加した診断ログ）によると、グラブ後
+フルスクリーン＋ポインターロック成功直後はマウスが一瞬動くが、その後対象PC側の
+マウスが固まる。一方 `pointermove` 件数は少なく、フレーム間隔・イベントループ
+遅延ともに正常（=#65 の診断でアプリ内部も Pi 側も固まっていないことを確認済み）。
 
-- フルスクリーン映像まわりの状態（ウィンドウサイズ・表示サイズ・実解像度・devicePixelRatio）を記録
-- マウス固まりまわりの処理時間（pointermove 受信〜送信の IPC 往復）を集計して記録
-- レンダラーのフレーム間隔・イベントループ遅延・映像フレームの進み方という「止まり方」の指標を記録
-- 未処理例外 / unhandledRejection をログに残す
+原因を特定し、`mousemove` 経路で pointermove が（1）ロック対象要素の遷移で
+失われること、（2）上部バーの自動表示により `barVisibleRef` フラグが
+`onPointerMove` の早期 return を引き金に飲み込まれること、（3）閉じるボタンが
+バー表示フラグを更新せず次フレームからイベントを飲み込み続けること、の
+3点で入力が実質的に停止していたことを修正した。
 
-## 実装内容
+## 原因（3点）
 
-### 1. メインプロセス側（`diagnostics.ts` 新規追加）
+### (a) ポインターロックの取得対象がフルスクリーン遷移で剥がれる
 
-- `createLagMonitor()`: `setInterval` の発射間隔を `performance.now()` と比較して
-  イベントループ遅延を集計。10 秒ごとに「件数 / 平均 / 最大 / しきい値超件数」を
-  スコープ `lag` で 1 行記録（間引き）
-- `formatUnhandledError()`: エラーオブジェクトを `name: message` に整形
-- `main.ts` で `process.on("uncaughtException")` / `process.on("unhandledRejection")` を
-  登録し、握り潰さず `error` スコープで記録（uncaughtException は記録後に終了）
-- lag モニタは `app.whenReady()` で起動し、`window-all-closed` で停止
+従来 `onToggleGrab` は 640x480 の `video-box` 要素に対して先に
+`requestPointerLock()` を呼び、その後に `enterFullscreen()` を実行していた。
+フルスクリーンへの切り替え（`requestFullscreen`）で DOM ノードの配置が差し替
+わると、Chrome は小要素に対して取ったロックを剥がすことがある。`pointerlockchange`
+の unlock 側は `barVisibleRef` を戻さないため、以降の pointermove が
+`if (barVisibleRef.current) return` で飲み込まれ、一瞬動いて固まる症状になる。
 
-### 2. レンダラー側（`renderer/index.tsx`）
+### (b) 上方向 movementY の蓄積でバーが暗黙に表示され、pointermove を飲み込む
 
-映像まわり（スコープ `video-metrics` / `grab-metrics`）:
+`videoBoxOffsetYRef` は上方向 movementY に対して無条件に
+`Math.max(-200, ...)` で蓄積し続けていた。フルスクリーン直後に上へ少し動かす
+だけでオフセットが −200 に達し、`onPointerMove` が `setBarVisible(true)` を
+実行。バー表示フラグの再レンダで `barVisibleRef` が true になり、以降の
+pointermove が早期 return で全て飲み込まれる。蓄積をリセットする経路
+（ロック取得、バー表示／非表示、グラブ解除）がどこにも無かったため、
+バーが一度出るとマウスは固まり続ける。
 
-- 記録する値: ウィンドウサイズ（innerWidth/Height・outerWidth/Height）、
-  ウィンドウ screenX/Y、映像要素の表示サイズ（clientWidth/Height、CSS 上）、
-  映像の実解像度（videoWidth/videoHeight）、親コンテナのサイズ、devicePixelRatio
-- 記録タイミング: リサイズ時（200ms スロットル）、フルスクリーン遷移時（300ms 遅延）、
-  グラブ開始直後とその後 1 秒おき（5 秒間 → 遷移直後だけ小さいのかずっと小さいのか判別可能）
+### (c) 閉じるボタンが `barVisibleRef` を更新しない
 
-マウス固まりまわり:
+閉じるボタンは `setBarVisible(false)` のみを実行し、`barVisibleRef` を
+更新していなかった。`barVisibleRef` は次フレームで `visible` を参照して
+再設定するため、クリック直後の pointermove が最大1フレーム分
+`if (barVisibleRef.current) return` で飲み込まれる。
 
-- pointermove 受信から送信完了までの時間を計測し、**1 秒ごとに集計**
-  （件数 / 最大処理時間 / 最大 IPC 送信時間）をスコープ `mousemove` で記録
-- `requestAnimationFrame` のフレーム間隔を集計。100ms 超の長いフレームは即時記録、
-  1 秒ごとの集計（最大フレーム間隔 / 平均 / フレーム数）もスコープ `frame` で記録
-- 映像フレームの進み: 1 秒ごとに `currentTime` / `readyState` をスコープ
-  `video-progress` で記録し、受信・描画が止まっていなかったか判別可能
-- window 単位の `error` / `unhandledrejection` ハンドラをスコープ `error` で記録
+### 副次: 統計ログの欠片
 
-### 3. 固まり防止の設計
+`mousemove` 統計に zero（movementX/Y とも 0）とバー表示フラグが無かったため、
+実機ログで「バー表示による飲み込み」か「movement 値 0」かを実機ログだけで
+切り分けできなかった。
 
-- 集計 + 間引き（1 秒 / 10 秒バッチ）で書き込み回数を抑える
-- 既存 IPC `log-write` 経由で `userData/logs/kvm-YYYY-MM-DD.log` に追記
-  （ロガー側で非同期書き込み・サニタイズ済み）
-- 記録するキーの内容やトークン等の秘密情報は含めない（サイズ・時間・カウンタのみ）
+## 対策
 
-## テスト
+`apps/desktop/src/renderer/index.tsx` のみ:
 
-- `diagnostics.test.ts` 新規追加（LagAggregator の集計 / しきい値判定、
-  formatLagReport、createLagMonitor の fake timer 動作、formatUnhandledError）
+1. **(a) ロック対象を `document.body` に固定し、フルスクリーン化を先に行う**
+   - `onToggleGrab`: まず `enterFullscreen()` を await してから
+     `requestPointerLock()` を呼ぶ（`document.body` をロック対象に固定）。
+     フルスクリーン化が失敗した場合はマウスを即復旧し
+     `releaseGrab("フルスクリーン化失敗")` として扱う。
+   - `onPointerLockChange`: ロック取得時に `videoBoxOffsetYRef` を 0 に
+     リセット（バー位置を基準に戻す）。
+2. **(b) accumY を「バーを閉じる方向」の movementY だけを減算＋定期リセット**
+   - `videoBoxOffsetYRef` の更新を `Math.min(0, accumY + |movementY|)` に
+     変更。下方向 movementY は accumY を 0 へ寄せるため、バー位置は上へ少し
+     動かすだけで −200 に達しなくなる。
+   - ロック取得・バー表示／非表示・グラブ解除で accumY をリセット。
+   - movementX/Y とも 0 のイベントは統計に `zero` として数えて早期 return。
+3. **(c) `hideTopBar()` を新設**
+   - 閉じるボタンから `hideTopBar()` を呼ぶ。`barVisibleRef`・`barVisible`
+     state・`videoBoxOffsetYRef` をまとめて更新し、クリック直後から
+     pointermove が飲む事なく、バー位置も基準に戻る。
+4. **統計ログの拡充**: 1秒ごとの `mousemove` 統計に `zero`（movement 0 だった
+   件数）と `bar`（バー表示フラグ）を追加。
+
+## mousemove 経路のブロッキング処理について
+
+#61 導入時の設計（rAF 集約の fire-and-forget、1秒スロットルの非同期ログ）は
+維持。`onPointerMove` 自体は同期ブロッキングを含まず、状態更新は
+`barVisible` 遷移時のみ（通常操作では発火しない）。
 
 ## テストゲート
 
@@ -62,27 +83,23 @@ Closes #65
 docker compose run --rm gate
 ```
 
-**結果**: ✅ 成功
-
-- TypeScript 型チェック・テスト・ビルド: desktop 75/75 テスト（15 スイート、diagnostics 含む）パス
-- シェル構文チェック（shellcheck）: パス
-- Python テスト: 90 tests OK
+- 結果: ✅ **成功**（ビルド・型チェック・テスト・shellcheck・Python unittest すべてパス）
+- 自動テスト: desktop パッケージの既存テスト（メインプロセスの
+  connection / mdns / input / logger / diagnostics）が全てパス。
+  レンダラー側（`index.tsx`）はテストハーネスが無いため、今回の修正は
+  レンダラーのみで自動テストのカバー外。実機確認チェックリストで担保する。
 
 ## 変更ファイル
 
-- `apps/desktop/src/main/diagnostics.ts` — イベントループ遅延モニタ（新規）
-- `apps/desktop/src/main/diagnostics.test.ts` — モニタのテスト（新規）
-- `apps/desktop/src/main/main.ts` — lag モニタ起動/停止・未処理例外ハンドラ追加
-- `apps/desktop/src/renderer/index.tsx` — 映像メトリクス / マウス集計 / フレーム統計 / 映像進捗の記録
-- `apps/desktop/package.json` — テストスクリプトに diagnostics.test.js 追加
+- `apps/desktop/src/renderer/index.tsx`（+77 / −19）
 
 ## 実機確認チェックリスト
 
-- [ ] `userData/logs/kvm-YYYY-MM-DD.log` にスコープ `video-metrics` /
-      `grab-metrics` / `mousemove` / `frame` / `video-progress` / `lag` / `error`
-      の行が記録される
-- [ ] フルスクリーン遷移前後で映像の表示サイズと実解像度の記録を比較できる
-- [ ] マウス操作中に `mousemove` の 1 秒集計（件数・最大処理時間）が流れる
-- [ ] 固まり時に `lag`（イベントループ遅延）と `video-progress`（currentTime の進み）で
-      原因側（レンダラー / メイン / 映像受信）を切り分けられる
-- [ ] ログ追加自体が動作を遅くしない（固まり引入りのログにならない）
+- [ ] Pi Zero 2W で `setup_hid.sh` を実行し、gadget が `/dev/hidg0` を作成できる（既存動作）
+- [ ] グラブ → フルスクリーン → ポインターロック取得成功（`[pointerlock] ロック取得成功`）
+- [ ] グラブ中にマウスを動かし続けても固まらず、対象PCへ相対移動が届き続ける
+- [ ] 上方向に動かしても上部バーが暗黙に表示されず、`mousemove` 統計が
+      `bar=0` のまま維持され、`zero` が爆発しない
+- [ ] 上部バーの「閉じる」で入力が即座に復旧する
+- [ ] ロック喪失 → クリックで復旧
+- [ ] 切断・再接続後も復旧する
