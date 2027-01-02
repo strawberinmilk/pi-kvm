@@ -245,11 +245,28 @@ function CameraPanel({ connected, statusLabel }: { connected: boolean; statusLab
     setError(null);
     (async () => {
       try {
+        // 解像度を指定しないとデフォルトの640x480を掴むため、1920x1080/60fpsをidealで要求する。
+        // exactにしないので1080p非対応のデバイスではフォールバックする。
         const newStream = await navigator.mediaDevices.getUserMedia({
-          video: { deviceId: { exact: deviceId } },
+          video: {
+            deviceId: { exact: deviceId },
+            width: { ideal: 1920 },
+            height: { ideal: 1080 },
+            frameRate: { ideal: 60 },
+          },
         });
         activeStreamRef.current = newStream;
         setStream(newStream);
+
+        // 取得できた解像度・fpsを記録する（track settings）
+        const track = newStream.getVideoTracks()[0];
+        if (track !== undefined) {
+          const s = track.getSettings();
+          logWrite(
+            "camera",
+            `取得解像度=${s.width ?? "?"}x${s.height ?? "?"} fps=${s.frameRate ?? "?"} deviceId=${s.deviceId ?? deviceId}`,
+          );
+        }
         // 選択を保存して次回復元する
         localStorage.setItem(DEVICE_STORAGE_KEY, deviceId);
         localStorage.setItem(CAMERA_STREAM_STORAGE_KEY, deviceId);
