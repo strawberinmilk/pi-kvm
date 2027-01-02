@@ -6,7 +6,9 @@
   <title>pi-kvm</title>
   <style>
     body { margin: 0; font-family: system-ui, sans-serif; background: #111; color: #eee; }
-    main { padding: 16px; display: flex; flex-direction: column; gap: 16px; max-width: 960px; }
+    /* issue #64: mainのmax-width: 960pxを撤廃。親が画面幅いっぱいに広がり、
+     * video-boxがフルスクリーン・リサイズ時の制約なく追従できるようにする。 */
+    main { padding: 16px; display: flex; flex-direction: column; gap: 16px; }
     section { border: 1px solid #333; border-radius: 8px; padding: 12px; }
     h2 { margin-top: 0; font-size: 1rem; color: #999; }
     button { background: #2a6; color: #fff; border: 0; border-radius: 4px; padding: 8px 14px; cursor: pointer; }
@@ -14,19 +16,53 @@
     input, select { background: #222; color: #eee; border: 1px solid #555; border-radius: 4px; padding: 6px; }
     .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
     .error { color: #f66; }
-    /* 映像はアスペクト比を保ってレターボックス表示する */
-    .video-box { width: 100%; max-width: 640px; background: #000; }
-    /* issue #53: video要素がvideo-boxいっぱいに広がり、アスペクト比維持で黒帯を埋める */
-    .video-letterbox { display: block; width: 100%; height: 100%; min-height: 360px; max-height: 360px; object-fit: contain; }
+    /* issue #64: video-boxのレイアウト修正。
+     * 旧: .video-letterboxにmin/max-height: 360px（issue #53の残骸）が残っており、
+     *     height: autoな親に対してvideo要素が内在サイズ640x480で潰れていた。
+     * 新: video-boxにaspect-ratio: 16/9で確定高さを与え、video要素は
+     *     absolute inset: 0で親いっぱいに広げ、object-fit: containで
+     *     アスペクト比維持・黒帯表示にする。固定サイズは持たせない。 */
+    .video-box {
+      position: relative;
+      width: 100%;
+      max-width: 1280px;
+      aspect-ratio: 16 / 9;
+      background: #000;
+    }
+    /* issue #64: video要素は親（video-box）いっぱいに広がり、
+     * アスペクト比を維持したまま黒帯を埋める。
+     * position: absolute + inset: 0 により親の確定サイズに追従し、
+     * フルスクリーン遷移・リサイズの両方で追従する。 */
+    .video-letterbox {
+      position: absolute;
+      inset: 0;
+      display: block;
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+    }
     /* 掴み中は枠表示で状態を明示し、ネイティブカーソルは隠す。
-     * position: relative は issue #49 の top-bar absolute 配置用。 */
-    .video-box.grabbed { outline: 3px solid #e0552f; outline-offset: -3px; cursor: none; position: relative; }
-    /* フルスクリーン時（グラブ中）は映像を全画面表示し、アスペクト比は維持（issue #48, #53）。
+     * position: relative は基本クラス側に移設済み（issue #49 のtop-bar absolute配置用）。 */
+    .video-box.grabbed { outline: 3px solid #e0552f; outline-offset: -3px; cursor: none; }
+    /* フルスクリーン時（グラブ中）は映像を全画面表示し、アスペクト比は維持（issue #48, #53, #61, #64）。
      *  video要素がボックスいっぱいに広がり、object-fit: contain で黒帯を埋める。
-     *  issue #61: position: fixed で main / .video-box の padding・max-width 制約を回避し、
-     *  画面いっぱいに拡大されるようにする。 */
-    .video-box:fullscreen { width: 100vw; height: 100vh; max-width: none; max-height: none; background: #000; outline-offset: 0; display: flex; align-items: center; justify-content: center; position: fixed; inset: 0; margin: 0; z-index: 9999; }
-    .video-box:fullscreen .video-letterbox { width: 100vw; height: 100vh; min-height: 0; max-height: none; object-fit: contain; }
+     *  issue #64: 旧実装は flex中央寄せ + video-letterboxにも100vw/100vhを二重指定していたため、
+     *  箱が1904x145のように潰れていた。aspect-ratio: autoで確定高さをやめ、
+     *  position: fixed + inset: 0で画面全体を占め、video-letterboxの
+     *  absolute inset: 0がそのまま箱いっぱいに自然に広がる。 */
+    .video-box:fullscreen {
+      width: 100vw;
+      height: 100vh;
+      max-width: none;
+      max-height: none;
+      aspect-ratio: auto;
+      background: #000;
+      outline-offset: 0;
+      position: fixed;
+      inset: 0;
+      margin: 0;
+      z-index: 9999;
+    }
     .note { color: #999; font-size: 0.85rem; margin: 4px 0 0; }
     ul.hosts { list-style: none; padding: 0; margin: 0; display: flex; gap: 8px; flex-wrap: wrap; }
     ul.hosts li { border: 1px solid #555; border-radius: 4px; padding: 6px 10px; cursor: pointer; }
